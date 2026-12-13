@@ -1,0 +1,18 @@
+{
+  "expo": {
+    "name": "MyDoc",
+    "slug": "mydoc-mobile",
+    "version": "1.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "ios": {
+      "bundleIdentifier": "kz.mydoc.mobile",
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "kz.mydoc.mobile",
+      "versionCode": 1
+    }
+  }
+}

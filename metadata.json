@@ -1,0 +1,6 @@
+{
+  "name": "MyDoc",
+  "description": "Единая медицинская платформа для пациентов и врачей в Казахстане",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
