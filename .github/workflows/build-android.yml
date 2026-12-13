@@ -4,8 +4,12 @@ on:
   push:
     branches:
       - main
+      - master
     tags:
       - "v*"
+      - "MyDoc*"
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -92,8 +96,8 @@ jobs:
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v1.1.{0}', github.run_number) }}
-          name: MyDoc Android ${{ github.ref_type == 'tag' && github.ref_name || format('v1.1.{0}', github.run_number) }}
+          tag_name: ${{ github.event_name == 'release' && github.event.release.tag_name || (github.ref_type == 'tag' && github.ref_name || format('v1.1.{0}', github.run_number)) }}
+          name: MyDoc Android ${{ github.event_name == 'release' && github.event.release.tag_name || (github.ref_type == 'tag' && github.ref_name || format('v1.1.{0}', github.run_number)) }}
           body: |
             Автоматическая сборка Android APK для платформы **MyDoc**.
             Тестовый вход пациента: `+7 777 788 8888` / `n65E7759`.
