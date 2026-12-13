@@ -51,8 +51,11 @@ jobs:
       - name: Expo Prebuild Android
         run: npx expo prebuild --platform android --clean --no-install
 
-      - name: Ensure Release Keystore and Signing
+      - name: Align Kotlin 1.9.25 and Release Signing
         run: |
+          if [ -f node_modules/@react-native/gradle-plugin/gradle/libs.versions.toml ]; then
+            sed -i 's/^kotlin = "1\.9\.[0-9]*"/kotlin = "1.9.25"/' node_modules/@react-native/gradle-plugin/gradle/libs.versions.toml
+          fi
           if [ ! -f android/app/mydoc-release.keystore ]; then
             keytool -genkeypair -v -storetype PKCS12 \
               -keystore android/app/mydoc-release.keystore \
@@ -60,6 +63,18 @@ jobs:
               -storepass mydoc123 -keypass mydoc123 \
               -dname "CN=MyDoc, OU=Mobile, O=MyDoc KZ, L=Almaty, S=Almaty, C=KZ"
           fi
+          if grep -q "^android.kotlinVersion=" android/gradle.properties; then
+            sed -i 's/^android.kotlinVersion=.*/android.kotlinVersion=1.9.25/' android/gradle.properties
+          else
+            echo "android.kotlinVersion=1.9.25" >> android/gradle.properties
+          fi
+          python3 -c '
+          p = "android/build.gradle"
+          c = open(p).read()
+          c = c.replace("classpath(\x27org.jetbrains.kotlin:kotlin-gradle-plugin\x27)", "classpath(\x27org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.25\x27)")
+          c = c.replace("classpath(\"org.jetbrains.kotlin:kotlin-gradle-plugin\")", "classpath(\"org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.25\")")
+          open(p, "w").write(c)
+          '
           if ! grep -q "mydoc-release.keystore" android/app/build.gradle; then
             python3 -c '
           p = "android/app/build.gradle"
@@ -83,7 +98,7 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          ./gradlew assembleRelease --no-daemon -Pandroid.kotlinVersion=1.9.25
 
       - name: Locate APK
         id: apk
