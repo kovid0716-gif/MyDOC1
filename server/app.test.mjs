@@ -213,6 +213,23 @@ test('демо-код действует только для демо-номер
   assert.equal(await verify('77777888888', 'doctor'), 400);
 });
 
+test('лимит считается по заголовку IP от прокси, подделка начала списка не помогает', async () => {
+  const server = createApp({
+    mydoc: {}, secret: 'x'.repeat(32), sendSms: async () => {}, clientIpHeader: 'x-forwarded-for',
+  }).listen(0);
+  servers.push(server);
+  await new Promise((r) => server.once('listening', r));
+  const request = async (n, forwarded) =>
+    (await fetch(`http://127.0.0.1:${server.address().port}/auth/request`, {
+      method: 'POST',
+      headers: { 'X-Forwarded-For': forwarded },
+      body: JSON.stringify({ phone: `770100001${String(n).padStart(2, '0')}` }),
+    })).status;
+  for (let i = 0; i < 20; i++) assert.equal(await request(i, `1.1.1.${i}, 9.9.9.9`), 200);
+  assert.equal(await request(20, '2.2.2.2, 9.9.9.9'), 429);
+  assert.equal(await request(21, '8.8.8.8'), 200);
+});
+
 test('Mobizon: формат запроса и ошибка', async () => {
   let sent;
   const reply = (code) => async (url, init) => {

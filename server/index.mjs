@@ -12,15 +12,22 @@ if (env.DEMO_PHONE && !/^\d{6}$/.test(env.DEMO_CODE ?? '')) {
   throw new Error('DEMO_CODE: нужно 6 цифр');
 }
 
+let doctorPhones;
+try {
+  doctorPhones = JSON.parse(env.DOCTOR_PHONES || '{}');
+} catch {
+  throw new Error('DOCTOR_PHONES: нужен формат {"437":"77010000000"}');
+}
+
 const port = Number(env.PORT || 8080);
 createApp({
   mydoc: createMyDoc({ token: env.MYDOC_TOKEN }),
   sendSms: createSms(env),
   secret: env.SESSION_SECRET,
-  doctorPhones: JSON.parse(env.DOCTOR_PHONES || '{}'),
+  doctorPhones,
   demo: env.DEMO_PHONE
     ? { phone: normalizePhone(env.DEMO_PHONE), code: env.DEMO_CODE }
     : undefined,
   dailyLimit: Number(env.SMS_DAILY_LIMIT || 200),
-  trustProxy: env.TRUST_PROXY === '1',
+  clientIpHeader: (env.CLIENT_IP_HEADER ?? '').toLowerCase(),
 }).listen(port, () => console.log(`MyDoc server: порт ${port}, SMS: ${env.SMS_PROVIDER}`));

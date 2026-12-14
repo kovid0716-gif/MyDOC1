@@ -3,8 +3,8 @@ import * as SecureStore from 'expo-secure-store';
 /** Адрес сервера MyDoc (папка server). Токен MyDoc хранится на нём, а не в приложении. */
 export const SERVER_URL = (process.env.EXPO_PUBLIC_API_URL ?? '').trim().replace(/\/+$/, '');
 
-// Сервер держит общую очередь к MyDoc, поэтому ответ может прийти не сразу.
-const REQUEST_TIMEOUT_MS = 60_000;
+// Сервер держит общую очередь к MyDoc, а на бесплатном хостинге ещё и просыпается около минуты.
+const REQUEST_TIMEOUT_MS = 100_000;
 const TOKEN_KEY = 'mydoc_session_token';
 
 let sessionToken: string | null = null;

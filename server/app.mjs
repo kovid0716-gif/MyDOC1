@@ -109,7 +109,7 @@ export function createApp({
   doctorPhones = {},
   demo,
   dailyLimit = 200,
-  trustProxy = false,
+  clientIpHeader = '',
   now,
 }) {
   const tokens = createTokens(secret, now);
@@ -295,12 +295,21 @@ export function createApp({
     );
   }
 
+  let warnedNoIpHeader = false;
+  function clientIp(req) {
+    if (!clientIpHeader) return req.socket.remoteAddress;
+    // В списке адресов последний дописал ближайший прокси; начало клиент может подделать.
+    const value = String(req.headers[clientIpHeader] ?? '').split(',').at(-1).trim();
+    if (!value && !warnedNoIpHeader && req.url.startsWith('/auth/')) {
+      warnedNoIpHeader = true;
+      console.warn(`Нет заголовка ${clientIpHeader}: лимиты считаются на всех пользователей сразу`);
+    }
+    return value || req.socket.remoteAddress;
+  }
+
   async function route(req) {
     const url = new URL(req.url, 'http://localhost');
-    // Ближайший прокси дописывает адрес клиента последним; начало списка можно подделать.
-    const forwarded =
-      trustProxy && String(req.headers['x-forwarded-for'] ?? '').split(',').at(-1).trim();
-    const ip = forwarded || req.socket.remoteAddress;
+    const ip = clientIp(req);
     const action = url.pathname.match(/^\/auth\/(\w+)$/)?.[1];
     if (url.pathname === '/health') return { ok: true };
     if (action && req.method === 'POST' && Object.hasOwn(authRoutes, action)) {
