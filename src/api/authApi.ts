@@ -82,7 +82,12 @@ export async function serverRequest<T>(
 type Row = Record<string, unknown>;
 type Role = 'patient' | 'doctor';
 
-export interface PhoneVerified {
+/** Приходит только после кода из SMS и разрешает задать пароль. */
+interface PasswordOffer {
+  has_password?: boolean;
+  password_token?: string;
+}
+export interface PhoneVerified extends PasswordOffer {
   phone_token: string;
   cards: Row[];
   branches: Row[];
@@ -91,7 +96,7 @@ export interface PatientAuth {
   token: string;
   patient: Row;
 }
-export interface DoctorAuth {
+export interface DoctorAuth extends PasswordOffer {
   token: string;
   doctor_id: number;
 }
@@ -104,6 +109,12 @@ export const authApi = {
     post<PhoneVerified>('/auth/verify', { role: 'patient', phone, code }),
   verifyDoctor: (phone: string, code: string) =>
     post<DoctorAuth>('/auth/verify', { role: 'doctor', phone, code }),
+  loginPatient: (phone: string, password: string) =>
+    post<PhoneVerified>('/auth/login', { role: 'patient', phone, password }),
+  loginDoctor: (phone: string, password: string) =>
+    post<DoctorAuth>('/auth/login', { role: 'doctor', phone, password }),
+  setPassword: (passwordToken: string, password: string) =>
+    post<{ ok: true }>('/auth/password', { password_token: passwordToken, password }),
   selectCard: (phoneToken: string, cardId: number) =>
     post<PatientAuth>('/auth/select', { phone_token: phoneToken, card_id: cardId }),
   register: (phoneToken: string, form: { fio: string; iin: string; branch_id: number }) =>

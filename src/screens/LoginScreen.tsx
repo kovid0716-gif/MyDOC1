@@ -12,13 +12,22 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
+  Eye,
+  EyeOff,
   KeyRound,
+  Lock,
   Phone,
   ShieldCheck,
   Stethoscope,
   User,
 } from 'lucide-react-native';
-import { authApi, clearSessionToken, PhoneVerified, saveSessionToken } from '../api/authApi';
+import {
+  authApi,
+  clearSessionToken,
+  DoctorAuth,
+  PhoneVerified,
+  saveSessionToken,
+} from '../api/authApi';
 import { mapPatient, mydocApi } from '../api/mydocApi';
 import { COLORS, commonStyles } from '../theme/theme';
 import { AppSession, UserRole } from '../types/mydoc';
@@ -28,7 +37,8 @@ interface LoginScreenProps {
   onAuthenticated: (session: AppSession, token: string) => Promise<void>;
 }
 
-type Step = 'phone' | 'code' | 'cards' | 'register';
+type Step = 'phone' | 'code' | 'newPassword' | 'cards' | 'register';
+type Method = 'password' | 'sms';
 
 const RESEND_SECONDS = 60;
 
@@ -36,7 +46,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [role, setRole] = useState<UserRole>('patient');
   const [step, setStep] = useState<Step>('phone');
   const [phone, setPhone] = useState('+7 ');
+  const [method, setMethod] = useState<Method>('password');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [code, setCode] = useState('');
+  // Пользователь сам попросил создать или восстановить пароль.
+  const [wantsPassword, setWantsPassword] = useState(false);
+  const [doctorAuth, setDoctorAuth] = useState<DoctorAuth | null>(null);
   const [verified, setVerified] = useState<PhoneVerified | null>(null);
   const [fio, setFio] = useState('');
   const [iin, setIin] = useState('');
@@ -58,7 +74,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
 
   const restart = () => {
     setCode('');
+    setPassword('');
+    setShowPassword(false);
+    setWantsPassword(false);
     setVerified(null);
+    setDoctorAuth(null);
     setResendSeconds(0);
     goTo('phone');
   };
@@ -92,8 +112,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     await onAuthenticated({ role: 'patient', patient, selectedBranchId }, auth.token);
   };
 
-  const enterAsDoctor = async () => {
-    const { token, doctor_id } = await authApi.verifyDoctor(phone, code);
+  const enterAsDoctor = async ({ token, doctor_id }: DoctorAuth) => {
     // Список врачей доступен только вошедшим, поэтому токен нужен до запроса.
     await saveSessionToken(token);
     try {
@@ -105,22 +124,63 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       );
     } catch (e) {
       await clearSessionToken();
-      // Код уже использован, его нельзя отправить второй раз.
+      // Код из SMS уже использован, его нельзя отправить второй раз.
       restart();
       throw e;
     }
   };
 
+  const acceptPatient = (result: PhoneVerified) => {
+    setVerified(result);
+    setBranchId(result.branches.length > 0 ? Number(result.branches[0].id) : null);
+  };
+
+  const cardsStep = (result: PhoneVerified | null): Step =>
+    result && result.cards.length > 0 ? 'cards' : 'register';
+
+  const openNewPassword = () => {
+    setPassword('');
+    setShowPassword(false);
+    setStep('newPassword');
+  };
+
   const verifyCode = () =>
     run(async () => {
       if (role === 'doctor') {
-        await enterAsDoctor();
+        const auth = await authApi.verifyDoctor(phone, code);
+        if (auth.password_token && (wantsPassword || !auth.has_password)) {
+          setDoctorAuth(auth);
+          openNewPassword();
+        } else {
+          await enterAsDoctor(auth);
+        }
         return;
       }
       const result = await authApi.verifyPatient(phone, code);
-      setVerified(result);
-      setBranchId(result.branches.length > 0 ? Number(result.branches[0].id) : null);
-      setStep(result.cards.length > 0 ? 'cards' : 'register');
+      acceptPatient(result);
+      if (result.password_token && (wantsPassword || !result.has_password)) openNewPassword();
+      else setStep(cardsStep(result));
+    });
+
+  const loginWithPassword = () =>
+    run(async () => {
+      if (role === 'doctor') {
+        await enterAsDoctor(await authApi.loginDoctor(phone, password));
+        return;
+      }
+      const result = await authApi.loginPatient(phone, password);
+      acceptPatient(result);
+      setPassword('');
+      setStep(cardsStep(result));
+    });
+
+  const finishNewPassword = (save: boolean) =>
+    run(async () => {
+      const passwordToken = (doctorAuth ?? verified)?.password_token;
+      if (save && passwordToken) await authApi.setPassword(passwordToken, password);
+      setPassword('');
+      if (doctorAuth) await enterAsDoctor(doctorAuth);
+      else setStep(cardsStep(verified));
     });
 
   const selectCard = (cardId: number) =>
@@ -158,16 +218,91 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     </TouchableOpacity>
   );
 
+  const renderPasswordInput = (isNew: boolean) => (
+    <View style={styles.inputRow}>
+      <Lock size={18} color={COLORS.textSecondary} />
+      <TextInput
+        style={styles.inputInner}
+        value={password}
+        onChangeText={setPassword}
+        placeholder={isNew ? 'От 8 символов, буквы и цифры' : 'Введите пароль'}
+        placeholderTextColor={COLORS.textMuted}
+        secureTextEntry={!showPassword}
+        autoCapitalize="none"
+        autoCorrect={false}
+        textContentType={isNew ? 'newPassword' : 'password'}
+        autoComplete={isNew ? 'new-password' : 'current-password'}
+        maxLength={128}
+        accessibilityLabel={isNew ? 'Новый пароль' : 'Пароль'}
+      />
+      <TouchableOpacity
+        onPress={() => setShowPassword((shown) => !shown)}
+        hitSlop={12}
+        accessibilityRole="button"
+        accessibilityLabel={showPassword ? 'Скрыть пароль' : 'Показать пароль'}
+      >
+        {showPassword ? (
+          <EyeOff size={18} color={COLORS.textSecondary} />
+        ) : (
+          <Eye size={18} color={COLORS.textSecondary} />
+        )}
+      </TouchableOpacity>
+    </View>
+  );
+
+  const renderNewPasswordStep = () => (
+    <>
+      <Text style={styles.cardHeading}>Придумайте пароль</Text>
+      <Text style={commonStyles.mutedText}>
+        Номер подтверждён. В следующий раз можно войти с номером {phone.trim()} и паролем, без SMS.
+      </Text>
+      {renderPasswordInput(true)}
+      {renderError()}
+      {renderSubmit(
+        'Сохранить и продолжить',
+        () => void finishNewPassword(true),
+        password.length >= 8
+      )}
+      <TouchableOpacity onPress={() => void finishNewPassword(false)} disabled={loading}>
+        <Text style={styles.otpLinkMuted}>Продолжить без пароля</Text>
+      </TouchableOpacity>
+    </>
+  );
+
   const renderPhoneStep = () => (
     <>
       <Text style={styles.cardHeading}>
         {role === 'patient' ? 'Вход для пациента' : 'Вход для врача'}
       </Text>
       <Text style={commonStyles.mutedText}>
-        {role === 'patient'
+        {method === 'password'
+          ? 'Логин — ваш номер телефона.'
+          : role === 'patient'
           ? 'Пришлём код в SMS. Если карты ещё нет, её можно оформить после входа.'
           : 'Код придёт на рабочий номер, который указала клиника.'}
       </Text>
+      <View style={styles.subSwitcher}>
+        {(['password', 'sms'] as const).map((item) => {
+          const active = method === item;
+          return (
+            <TouchableOpacity
+              key={item}
+              style={[styles.subTab, active && styles.subTabActive]}
+              onPress={() => {
+                setMethod(item);
+                setWantsPassword(false);
+                setError(null);
+              }}
+              disabled={loading}
+              accessibilityState={{ selected: active }}
+            >
+              <Text style={[styles.subTabText, active && styles.subTabTextActive]}>
+                {item === 'password' ? 'По паролю' : 'По SMS'}
+              </Text>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
       <View style={styles.fieldGroup}>
         <Text style={styles.fieldLabel}>Номер телефона</Text>
         <View style={styles.inputRow}>
@@ -184,8 +319,43 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           />
         </View>
       </View>
+      {method === 'password' ? (
+        <View style={styles.fieldGroup}>
+          <Text style={styles.fieldLabel}>Пароль</Text>
+          {renderPasswordInput(false)}
+        </View>
+      ) : null}
+      {wantsPassword ? (
+        <Text style={commonStyles.mutedText}>
+          Подтвердите номер по SMS, затем придумайте новый пароль.
+        </Text>
+      ) : null}
       {renderError()}
-      {renderSubmit('Получить код', () => void requestCode(), normalizeDigits(phone).length >= 10)}
+      {method === 'password' ? (
+        <>
+          {renderSubmit(
+            'Войти',
+            () => void loginWithPassword(),
+            normalizeDigits(phone).length >= 10 && password.length > 0
+          )}
+          <TouchableOpacity
+            onPress={() => {
+              setMethod('sms');
+              setWantsPassword(true);
+              setError(null);
+            }}
+            disabled={loading}
+          >
+            <Text style={styles.otpLinkActive}>Создать или восстановить пароль</Text>
+          </TouchableOpacity>
+        </>
+      ) : (
+        renderSubmit(
+          'Получить код',
+          () => void requestCode(),
+          normalizeDigits(phone).length >= 10
+        )
+      )}
     </>
   );
 
@@ -390,6 +560,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           <View style={[commonStyles.card, styles.authCard]}>
             {step === 'phone' ? renderPhoneStep() : null}
             {step === 'code' ? renderCodeStep() : null}
+            {step === 'newPassword' ? renderNewPasswordStep() : null}
             {step === 'cards' ? renderCardsStep() : null}
             {step === 'register' ? renderRegisterStep() : null}
           </View>

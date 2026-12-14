@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { createCodes, createLimiter, createTokens, normalizePhone } from './auth.mjs';
 import { HttpError } from './mydoc.mjs';
+import { createPasswords } from './passwords.mjs';
 
 const MINUTE = 60_000;
 const PATIENT_SESSION = 30 * 24 * 60 * MINUTE;
@@ -105,6 +106,7 @@ function validateRegistration(body) {
 export function createApp({
   mydoc,
   sendSms,
+  passwordStore,
   secret,
   doctorPhones = {},
   demo,
@@ -114,6 +116,7 @@ export function createApp({
 }) {
   const tokens = createTokens(secret, now);
   const registrations = createLimiter(3, 24 * 60 * MINUTE, now);
+  const passwords = createPasswords({ store: passwordStore, now });
   const codes = createCodes({ secret, sendSms, dailyLimit, demo, now });
   const doctors = new Map(
     Object.entries(doctorPhones).map(([id, phone]) => [normalizePhone(phone), Number(id)])
@@ -142,36 +145,65 @@ export function createApp({
     return claims;
   };
 
+  const readAccount = (body) => {
+    const role = body.role === 'doctor' ? 'doctor' : 'patient';
+    const phone = normalizePhone(body.phone);
+    return { role, phone, allowed: role === 'patient' || doctors.has(phone) };
+  };
+
+  /** Номер подтверждён (кодом или паролем): врач входит сразу, пациент выбирает карту. */
+  const enter = async (role, phone) => {
+    if (role === 'doctor') {
+      const id = doctors.get(phone);
+      return {
+        token: tokens.issue({ type: 'session', role, id, phone }, DOCTOR_SESSION),
+        role,
+        doctor_id: id,
+      };
+    }
+    const [cards, branches] = await Promise.all([cardsByPhone(phone), mydoc.get('/branches')]);
+    return {
+      phone_token: tokens.issue({ type: 'phone', phone }, 15 * MINUTE),
+      cards: cards.map(publicRow),
+      branches: branches.Data,
+    };
+  };
+
   const authRoutes = {
     async request(body, ip) {
-      const role = body.role === 'doctor' ? 'doctor' : 'patient';
-      const phone = normalizePhone(body.phone);
-      const allowed = role === 'patient' || doctors.has(phone);
+      const { role, phone, allowed } = readAccount(body);
       await codes.request({ role, phone, ip, allowed });
       return { ok: true };
     },
 
     async verify(body, ip) {
-      const role = body.role === 'doctor' ? 'doctor' : 'patient';
-      const phone = normalizePhone(body.phone);
-      codes.verify({ role, phone, code: body.code, ip });
-      if (role === 'doctor') {
-        const id = doctors.get(phone);
-        return {
-          token: tokens.issue({ type: 'session', role, id, phone }, DOCTOR_SESSION),
-          role,
-          doctor_id: id,
-        };
-      }
-      const [cards, branches] = await Promise.all([
-        cardsByPhone(phone),
-        mydoc.get('/branches'),
+      const { role, phone } = readAccount(body);
+      const { isDemo } = codes.verify({ role, phone, code: body.code, ip });
+      const [result, hasPassword] = await Promise.all([
+        enter(role, phone),
+        // Общему демо-номеру пароль не задаём: его сменил бы любой.
+        isDemo ? null : passwords.exists(role, phone),
       ]);
+      if (hasPassword === null) return result;
       return {
-        phone_token: tokens.issue({ type: 'phone', phone }, 15 * MINUTE),
-        cards: cards.map(publicRow),
-        branches: branches.Data,
+        ...result,
+        has_password: hasPassword,
+        password_token: tokens.issue({ type: 'password', role, phone }, 15 * MINUTE),
       };
+    },
+
+    async login(body, ip) {
+      const { role, phone, allowed } = readAccount(body);
+      await passwords.check({ role, phone, password: body.password, ip, allowed });
+      return enter(role, phone);
+    },
+
+    /** Задать или сменить пароль можно только сразу после кода из SMS. */
+    async password(body) {
+      const claims = tokens.read(body.password_token, 'password');
+      if (!claims) throw new HttpError(401, 'Время вышло. Подтвердите номер по SMS ещё раз.');
+      await passwords.save(claims.role, claims.phone, body.password);
+      return { ok: true };
     },
 
     async select(body) {

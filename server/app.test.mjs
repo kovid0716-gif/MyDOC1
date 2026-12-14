@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, beforeEach, test } from 'node:test';
 import { createApp } from './app.mjs';
 import { createMyDoc } from './mydoc.mjs';
+import { createMemoryStore } from './passwords.mjs';
 import { createSms } from './sms.mjs';
 
 const card = (id, phone, iin) => ({
@@ -16,11 +17,13 @@ let sms;
 let base;
 let clock;
 let patients;
+let passwordStore;
 const servers = [];
 
 beforeEach(async () => {
   calls = [];
   sms = [];
+  passwordStore = createMemoryStore();
   clock = Date.now();
   patients = [
     card(1, '77010000001', '900515300123'),
@@ -59,6 +62,7 @@ beforeEach(async () => {
   };
   const server = createApp({
     mydoc,
+    passwordStore,
     secret: 'x'.repeat(32),
     now: () => clock,
     sendSms: async (phone, text) => sms.push({ phone, code: text.match(/\d{6}/)[0] }),
@@ -211,6 +215,74 @@ test('демо-код действует только для демо-номер
   assert.equal(await verify('77777888888'), 200);
   assert.equal(await verify('77010000001'), 400);
   assert.equal(await verify('77777888888', 'doctor'), 400);
+});
+
+const PASSWORD = 'Верный-пароль-7';
+const signIn = (phone, password, role) => call('POST', '/auth/login', { phone, password, role });
+
+test('пароль задаётся после SMS и открывает только свои карты', async () => {
+  const phone = '77010000001';
+  const first = await verifyPhone(phone);
+  assert.equal(first.has_password, false);
+  const set = (password, password_token = first.password_token) =>
+    call('POST', '/auth/password', { password_token, password });
+  for (const weak of ['корот1', 'толькобуквы', '1234567890', 'a7010000001', undefined, 5]) {
+    assert.equal((await set(weak)).status, 400);
+  }
+  assert.equal((await set(PASSWORD, first.phone_token)).status, 401);
+  assert.equal((await set(PASSWORD)).status, 200);
+  assert.ok(!(await passwordStore.get('patient', phone)).includes(PASSWORD));
+
+  const ok = await signIn('8 701 000 00 01', PASSWORD);
+  assert.deepEqual(ok.body.cards.map((c) => c.id), [1, 2]);
+  assert.equal(ok.body.password_token, undefined);
+  const { phone_token } = ok.body;
+  assert.equal((await call('POST', '/auth/select', { phone_token, card_id: 1 })).status, 200);
+  assert.equal((await call('POST', '/auth/select', { phone_token, card_id: 3 })).status, 403);
+
+  const wrong = await signIn(phone, 'Неверный-пароль-7');
+  const unknown = await signIn('77020000003', PASSWORD);
+  assert.equal(wrong.status, 401);
+  assert.deepEqual(wrong, unknown);
+  assert.equal((await signIn(phone, undefined)).status, 401);
+});
+
+test('подбор пароля ограничен, вход по SMS при этом работает', async () => {
+  const phone = '77010000001';
+  const { password_token } = await verifyPhone(phone);
+  await call('POST', '/auth/password', { password_token, password: PASSWORD });
+  for (let i = 0; i < 10; i++) assert.equal((await signIn(phone, `bad${i}`)).status, 401);
+  assert.equal((await signIn(phone, PASSWORD)).status, 429);
+  clock += 61_000;
+  assert.equal((await verifyPhone(phone)).has_password, true);
+  clock += 15 * 60_000;
+  assert.equal((await signIn(phone, PASSWORD)).status, 200);
+});
+
+test('пароль пациента не открывает кабинет врача', async () => {
+  const phone = '77050000005';
+  const patient = await verifyPhone(phone);
+  await call('POST', '/auth/password', { password_token: patient.password_token, password: PASSWORD });
+  assert.equal((await signIn(phone, PASSWORD, 'doctor')).status, 401);
+  const doctor = await verifyPhone(phone, 'doctor');
+  await call('POST', '/auth/password', { password_token: doctor.password_token, password: 'Врачебный-9' });
+  const ok = await signIn(phone, 'Врачебный-9', 'doctor');
+  assert.equal(ok.body.doctor_id, 437);
+  assert.equal((await call('GET', '/api/patients', null, ok.body.token)).status, 200);
+  // Номер убрали из списка врачей: пароль в базе остался, но не действует.
+  await passwordStore.set('doctor', '77060000006', await passwordStore.get('doctor', phone));
+  assert.equal((await signIn('77060000006', 'Врачебный-9', 'doctor')).status, 401);
+});
+
+test('сбой базы не мешает входу по SMS, демо-номеру пароль не задать', async () => {
+  passwordStore.get = async () => { throw new Error('база недоступна'); };
+  const result = await verifyPhone('77010000001');
+  assert.equal(result.cards.length, 2);
+  assert.equal(result.password_token, undefined);
+  assert.equal((await signIn('77010000001', PASSWORD)).status, 503);
+  const demo = await call('POST', '/auth/verify', { phone: '77777888888', code: '112233' });
+  assert.equal(demo.status, 200);
+  assert.equal(demo.body.password_token, undefined);
 });
 
 test('лимит считается по заголовку IP от прокси, подделка начала списка не помогает', async () => {

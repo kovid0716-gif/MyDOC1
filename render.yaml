@@ -10,8 +10,8 @@ services:
     plan: free
     # Коды входа и лимиты хранятся в памяти, экземпляр должен быть один.
     numInstances: 1
-    # Зависимостей нет; новая версия не выкатится, если тесты не прошли.
-    buildCommand: npm test
+    # Новая версия не выкатится, если тесты не прошли.
+    buildCommand: npm ci && npm test
     startCommand: npm start
     healthCheckPath: /health
     envVars:
@@ -23,6 +23,10 @@ services:
         value: "50"
       - key: CLIENT_IP_HEADER
         value: cf-connecting-ip
+      - key: DATABASE_URL
+        fromDatabase:
+          name: mydoc-db
+          property: connectionString
       - key: SESSION_SECRET
         generateValue: true
       # Эти значения Render спросит при создании.
@@ -32,3 +36,11 @@ services:
         sync: false
       - key: DOCTOR_PHONES
         sync: false
+
+databases:
+  # Хеши паролей. Бесплатная база удаляется через 30 дней (+14 на продление):
+  # для постоянной работы нужен план 0.1c-256mb. Без неё остаётся вход по SMS.
+  - name: mydoc-db
+    plan: free
+    region: frankfurt
+    ipAllowList: []

@@ -1,6 +1,7 @@
 import { createApp } from './app.mjs';
 import { normalizePhone } from './auth.mjs';
 import { createMyDoc } from './mydoc.mjs';
+import { connectPgStore, createMemoryStore } from './passwords.mjs';
 import { createSms } from './sms.mjs';
 
 const { env } = process;
@@ -19,10 +20,16 @@ try {
   throw new Error('DOCTOR_PHONES: нужен формат {"437":"77010000000"}');
 }
 
+let passwordStore;
+if (env.DATABASE_URL) passwordStore = connectPgStore(env.DATABASE_URL);
+else if (env.NODE_ENV !== 'production') passwordStore = createMemoryStore();
+else console.warn('DATABASE_URL не задан: вход по паролю выключен, работает вход по SMS');
+
 const port = Number(env.PORT || 8080);
 createApp({
   mydoc: createMyDoc({ token: env.MYDOC_TOKEN }),
   sendSms: createSms(env),
+  passwordStore,
   secret: env.SESSION_SECRET,
   doctorPhones,
   demo: env.DEMO_PHONE

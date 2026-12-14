@@ -107,7 +107,7 @@ export function createCodes({ secret, sendSms, dailyLimit, demo, now = Date.now 
       }
       if (isDemo(role, phone)) {
         if (!same(code, demo.code)) throw new HttpError(400, 'Неверный код.');
-        return;
+        return { isDemo: true };
       }
       const key = `${role}:${phone}`;
       const entry = codes.get(key);
@@ -122,6 +122,7 @@ export function createCodes({ secret, sendSms, dailyLimit, demo, now = Date.now 
         throw new HttpError(400, 'Неверный код.');
       }
       codes.delete(key);
+      return { isDemo: false };
     },
   };
 }
