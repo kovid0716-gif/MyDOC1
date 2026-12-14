@@ -38,3 +38,14 @@ createApp({
   dailyLimit: Number(env.SMS_DAILY_LIMIT || 200),
   clientIpHeader: (env.CLIENT_IP_HEADER ?? '').toLowerCase(),
 }).listen(port, () => console.log(`MyDoc server: порт ${port}, SMS: ${env.SMS_PROVIDER}`));
+
+// Бесплатный Render усыпляет сервис после 15 минут без внешних запросов.
+// RENDER_EXTERNAL_URL — публичный адрес, его Render задаёт сам.
+if (env.KEEP_AWAKE === '1' && env.RENDER_EXTERNAL_URL) {
+  const ping = () =>
+    fetch(`${env.RENDER_EXTERNAL_URL}/health`, { signal: AbortSignal.timeout(30_000) })
+      .then((r) => r.ok || console.warn('KEEP_AWAKE: ответ', r.status))
+      .catch((error) => console.warn('KEEP_AWAKE:', error.message));
+  setInterval(ping, Number(env.KEEP_AWAKE_MS || 10 * 60_000));
+  console.log('KEEP_AWAKE включён');
+}

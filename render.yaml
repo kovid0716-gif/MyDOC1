@@ -5,8 +5,9 @@ services:
     runtime: node
     rootDir: server
     region: frankfurt
-    # free засыпает после 15 минут без запросов, первый вход потом ждёт около минуты.
-    # Без засыпания: 0.5c-512mb.
+    # free засыпает после 15 минут без запросов, поэтому включён KEEP_AWAKE.
+    # На нём 750 часов в месяц на все бесплатные сервисы: хватает на один сервер.
+    # Гарантированно без засыпания: 0.5c-512mb, тогда KEEP_AWAKE не нужен.
     plan: free
     # Коды входа и лимиты хранятся в памяти, экземпляр должен быть один.
     numInstances: 1
@@ -21,6 +22,8 @@ services:
         value: mobizon
       - key: SMS_DAILY_LIMIT
         value: "50"
+      - key: KEEP_AWAKE
+        value: "1"
       - key: CLIENT_IP_HEADER
         value: cf-connecting-ip
       - key: DATABASE_URL
