@@ -50,7 +50,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -69,11 +68,13 @@ import androidx.compose.ui.unit.sp
 import com.example.data.AlmatyDateUtils
 import com.example.model.AppSession
 import com.example.model.StatusTone
+import com.example.model.isUpcoming
 import com.example.ui.MyDocUiState
 import com.example.ui.MyDocViewModel
 import com.example.ui.components.ClinicHeader
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.StatusPill
+import com.example.ui.components.VisitCard
 import com.example.ui.theme.BorderSlate
 import com.example.ui.theme.CoolAlabaster
 import com.example.ui.theme.DarkTeal
@@ -133,13 +134,13 @@ fun DoctorScheduleScreen(
         horizontalArrangement = Arrangement.SpaceBetween,
       ) {
         Text(
-          "Приёмы на ${uiState.doctorScheduleDay}",
+          "Приёмы на ${AlmatyDateUtils.formatDateRu(uiState.doctorScheduleDay)}",
           fontSize = 16.sp,
           fontWeight = FontWeight.Bold,
           color = DeepNavy,
         )
         TextButton(
-          onClick = { viewModel.refreshDoctorSchedule(forceRefresh = true) },
+          onClick = { viewModel.refreshDoctorSchedule() },
           modifier = Modifier.testTag("doctor_schedule_refresh_button"),
         ) {
           Icon(Icons.Filled.Refresh, contentDescription = null, tint = DarkTeal, modifier = Modifier.size(16.dp))
@@ -184,7 +185,7 @@ fun DoctorScheduleScreen(
                   Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Filled.Schedule, contentDescription = null, tint = DarkTeal, modifier = Modifier.size(14.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text(AlmatyDateUtils.shortTime(item.timeFrom), fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, color = DarkTeal)
+                    Text(item.timeFrom + item.timeTo?.let { "–$it" }.orEmpty(), fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, color = DarkTeal)
                   }
                 }
                 StatusPill(statusCode = item.status)
@@ -253,7 +254,7 @@ fun DoctorPatientsScreen(
       ) {
         Text("База пациентов MyDoc", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MutedSlate)
         TextButton(
-          onClick = { viewModel.loadDoctorPatients(forceRefresh = true) },
+          onClick = { viewModel.loadDoctorPatients() },
           modifier = Modifier.testTag("doctor_patients_refresh_button"),
         ) {
           Icon(Icons.Filled.Refresh, contentDescription = null, tint = DarkTeal, modifier = Modifier.size(16.dp))
@@ -336,7 +337,6 @@ fun PatientDetailDoctorScreen(
   var objective by remember(patientId) { mutableStateOf("") }
   var diagnosis by remember(patientId) { mutableStateOf("") }
   var recommendations by remember(patientId) { mutableStateOf("") }
-  var attachStamp by remember(patientId) { mutableStateOf(true) }
   var savedNotice by remember(patientId) { mutableStateOf(false) }
   var validationError by remember(patientId) { mutableStateOf<String?>(null) }
 
@@ -393,6 +393,53 @@ fun PatientDetailDoctorScreen(
           }
         }
 
+        val now = AlmatyDateUtils.formatAlmatyDateTime().take(16)
+        val visits = uiState.selectedPatientVisits.filter { !it.isCancelled }
+        Text("Записи пациента (${visits.size})", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
+        if (visits.isEmpty()) {
+          Text("Записей в журнале нет.", fontSize = 13.sp, color = MutedSlate)
+        }
+        (visits.filter { it.isUpcoming(now) } + visits.filter { !it.isUpcoming(now) }.take(5)).forEach { VisitCard(it) }
+
+        Text("История осмотров (${uiState.selectedPatientHistory.size})", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
+        if (uiState.selectedPatientHistory.isEmpty()) {
+          EmptyStateCard(
+            icon = Icons.Filled.Description,
+            title = "Осмотров пока нет",
+            description = "В MyDoc нет протоколов осмотра этого пациента.",
+          )
+        } else {
+          uiState.selectedPatientHistory.forEach { rec ->
+            Card(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(16.dp),
+              colors = CardDefaults.cardColors(containerColor = PureWhite),
+              border = BorderStroke(1.dp, BorderSlate),
+            ) {
+              Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(rec.serviceName ?: "Осмотр специалиста", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = DeepNavy)
+                Text("${rec.doctorName ?: "Врач"} • ${AlmatyDateUtils.formatDateRu(rec.createdAt)}", fontSize = 12.sp, color = MutedSlate)
+                if (rec.isLocalStub) {
+                  StatusPill(
+                    labelOverride = "Хранится на устройстве, в MyDoc не отправляется",
+                    toneOverride = StatusTone.PENDING,
+                  )
+                }
+                rec.details.forEach { grp ->
+                  Surface(color = CoolAlabaster, shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, BorderSlate)) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                      Text(grp.groupName, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, color = DarkTeal)
+                      grp.data.forEach { d ->
+                        Text("${d.label?.let { "$it: " } ?: ""}${d.value}", fontSize = 13.sp, color = DeepNavy)
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
         // Protocol Form
         Card(
           modifier = Modifier.fillMaxWidth(),
@@ -401,9 +448,9 @@ fun PatientDetailDoctorScreen(
           border = BorderStroke(1.dp, BorderSlate),
         ) {
           Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Новый протокол осмотра", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
+            Text("Черновик протокола осмотра", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
             StatusPill(
-              labelOverride = "Локальная заглушка (POST /patient-seeing в разработке API)",
+              labelOverride = "Хранится на устройстве, в MyDoc не отправляется",
               toneOverride = StatusTone.PENDING,
             )
 
@@ -440,27 +487,6 @@ fun PatientDetailDoctorScreen(
               modifier = Modifier.fillMaxWidth(),
             )
 
-            Surface(
-              color = CoolAlabaster,
-              shape = RoundedCornerShape(12.dp),
-              border = BorderStroke(1.dp, BorderSlate),
-            ) {
-              Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-              ) {
-                Text(
-                  "Прикрепить PNG подпись и печать врача",
-                  fontSize = 13.sp,
-                  fontWeight = FontWeight.Bold,
-                  color = DeepNavy,
-                  modifier = Modifier.weight(1f),
-                )
-                Switch(checked = attachStamp, onCheckedChange = { attachStamp = it })
-              }
-            }
-
             if (!validationError.isNullOrBlank()) {
               Surface(color = StatusCancelledBg, shape = RoundedCornerShape(10.dp)) {
                 Text(
@@ -476,7 +502,7 @@ fun PatientDetailDoctorScreen(
             if (savedNotice) {
               Surface(color = StatusConfirmedBg, shape = RoundedCornerShape(10.dp)) {
                 Text(
-                  "Протокол сохранён локально и добавлен в историю осмотров.",
+                  "Черновик сохранён на этом устройстве.",
                   color = StatusConfirmedText,
                   fontSize = 13.sp,
                   fontWeight = FontWeight.Bold,
@@ -497,7 +523,6 @@ fun PatientDetailDoctorScreen(
                   objective = objective,
                   diagnosis = diagnosis,
                   recommendations = recommendations,
-                  attachSignatureStamp = attachStamp,
                 )
                 complaints = ""
                 objective = ""
@@ -512,46 +537,7 @@ fun PatientDetailDoctorScreen(
             ) {
               Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(6.dp))
-              Text("Сохранить протокол", fontWeight = FontWeight.Bold)
-            }
-          }
-        }
-
-        Text("История осмотров (${uiState.selectedPatientHistory.size})", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
-        if (uiState.selectedPatientHistory.isEmpty()) {
-          EmptyStateCard(
-            icon = Icons.Filled.Description,
-            title = "Осмотров пока нет",
-            description = "Заполните шаблон выше, чтобы добавить первый протокол.",
-          )
-        } else {
-          uiState.selectedPatientHistory.forEach { rec ->
-            Card(
-              modifier = Modifier.fillMaxWidth(),
-              shape = RoundedCornerShape(16.dp),
-              colors = CardDefaults.cardColors(containerColor = PureWhite),
-              border = BorderStroke(1.dp, BorderSlate),
-            ) {
-              Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(rec.serviceName ?: "Осмотр специалиста", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = DeepNavy)
-                Text("${rec.doctorName ?: "Врач"} • ${rec.createdAt}", fontSize = 12.sp, color = MutedSlate)
-                if (rec.isLocalStub) {
-                  StatusPill(
-                    labelOverride = "Локальная заглушка (POST /patient-seeing в разработке API)",
-                    toneOverride = StatusTone.PENDING,
-                  )
-                }
-                rec.details.forEach { grp ->
-                  Surface(color = CoolAlabaster, shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, BorderSlate)) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                      Text(grp.groupName, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, color = DarkTeal)
-                      grp.data.forEach { d ->
-                        Text("${d.label?.let { "$it: " } ?: ""}${d.value}", fontSize = 13.sp, color = DeepNavy)
-                      }
-                    }
-                  }
-                }
-              }
+              Text("Сохранить черновик", fontWeight = FontWeight.Bold)
             }
           }
         }
@@ -629,8 +615,8 @@ fun DoctorProfileScreen(
             Icon(Icons.Filled.MedicalServices, contentDescription = null, tint = DarkTeal)
             Spacer(modifier = Modifier.width(12.dp))
             Column {
-              Text("Доступные филиалы (ID)", fontSize = 12.sp, color = MutedSlate)
-              Text(session.doctor.branchIds.joinToString(", "), fontSize = 15.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
+              Text("Принимает в филиалах", fontSize = 12.sp, color = MutedSlate)
+              Text(doctorBranches.joinToString(", ") { it.name }, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
             }
           }
         }
@@ -662,11 +648,11 @@ fun DoctorProfileScreen(
         if (uiState.syncingAll) {
           CircularProgressIndicator(modifier = Modifier.size(18.dp), color = DarkTeal, strokeWidth = 2.dp)
           Spacer(modifier = Modifier.width(8.dp))
-          Text("Синхронизация с api.my-doc.kz...", fontWeight = FontWeight.Bold)
+          Text("Обновляем данные MyDoc...", fontWeight = FontWeight.Bold)
         } else {
           Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(modifier = Modifier.width(8.dp))
-          Text("Подтянуть обновления с API MyDoc", fontWeight = FontWeight.Bold)
+          Text("Обновить данные MyDoc", fontWeight = FontWeight.Bold)
         }
       }
 

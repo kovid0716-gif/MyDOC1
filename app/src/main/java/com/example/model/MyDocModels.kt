@@ -13,21 +13,14 @@ data class Patient(
   val phone: String,
   val iin: String,
   val branchId: Int? = null,
+  val birthDate: String? = null,
 )
 
 data class DoctorUser(
   val id: Int,
   val fullname: String,
-  val login: String? = null,
   val position: String? = null,
-  val branchIds: List<Int> = listOf(2),
-)
-
-data class UserPosition(
-  val id: Int,
-  val userId: Int,
-  val branchId: Int,
-  val positionName: String? = null,
+  val branchIds: List<Int> = emptyList(),
 )
 
 data class AppointmentJournalItem(
@@ -37,13 +30,19 @@ data class AppointmentJournalItem(
   val patientName: String?,
   val masterId: Int?,
   val doctorName: String?,
-  val serviceId: Int?,
+  val serviceIds: List<Int>,
   val serviceName: String?,
   val day: String,
   val timeFrom: String,
+  val timeTo: String? = null,
   val status: Int,
-  val comment: String? = null,
+  val isCancelled: Boolean = false,
+  val price: Double? = null,
 )
+
+/** Предстоящая запись: не отменена и ещё не началась; now — «yyyy-MM-dd HH:mm» по Алматы. */
+fun AppointmentJournalItem.isUpcoming(now: String): Boolean =
+  !isCancelled && status in setOf(1, 4, 5) && "$day $timeFrom" > now
 
 data class BookingService(
   val id: Int,
@@ -57,11 +56,12 @@ data class BookingStaffMember(
   val id: Int,
   val fullname: String,
   val specialty: String,
+  val price: Double? = null,
+  val duration: Int? = null,
 )
 
 data class BookingSlot(
   val timeFrom: String,
-  val available: Boolean = true,
 )
 
 data class PatientSeeingDetailItem(
@@ -88,6 +88,7 @@ data class PatientSeeingRecord(
 data class JournalPayment(
   val id: Int,
   val amount: Double,
+  val isIncome: Boolean,
   val paymentType: String,
   val createdAt: String,
   val comment: String? = null,

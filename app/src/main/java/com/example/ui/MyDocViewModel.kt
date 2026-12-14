@@ -6,9 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AlmatyDateUtils
 import com.example.data.LocalMyDocStore
 import com.example.data.MyDocApiClient
-import com.example.data.PendingWhatsAppOtp
 import com.example.data.QueueState
-import com.example.data.WhatsAppOtpClient
 import com.example.model.AppSession
 import com.example.model.AppointmentJournalItem
 import com.example.model.BookingService
@@ -22,14 +20,12 @@ import com.example.model.PatientSeeingDetailItem
 import com.example.model.PatientSeeingGroup
 import com.example.model.PatientSeeingRecord
 import com.example.model.PaymentCheck
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.supervisorScope
 
 enum class PatientTab { HOME, BOOKING, MEDCARD, PROFILE }
 enum class DoctorTab { SCHEDULE, PATIENTS, PROFILE }
@@ -41,9 +37,8 @@ data class MyDocUiState(
   val loadingDoctors: Boolean = false,
   val authLoading: Boolean = false,
   val authError: String? = null,
-  val whatsAppCodeSentTo: String? = null,
-  val whatsAppSuccessNotice: String? = null,
-  val whatsAppResendSeconds: Int = 0,
+  // На один телефон в MyDoc бывает оформлено несколько карт — пациент выбирает свою.
+  val patientChoices: List<Patient> = emptyList(),
 
   // Patient tabs
   val patientTab: PatientTab = PatientTab.HOME,
@@ -83,6 +78,7 @@ data class MyDocUiState(
   val selectedPatientId: Int? = null,
   val selectedPatientFallbackName: String? = null,
   val selectedPatientProfile: Patient? = null,
+  val selectedPatientVisits: List<AppointmentJournalItem> = emptyList(),
   val selectedPatientHistory: List<PatientSeeingRecord> = emptyList(),
   val detailLoading: Boolean = false,
   val detailError: String? = null,
@@ -91,369 +87,160 @@ data class MyDocUiState(
 )
 
 class MyDocViewModel(application: Application) : AndroidViewModel(application) {
-  val api = MyDocApiClient(application)
+  private val api = MyDocApiClient(application)
   private val store = LocalMyDocStore(application)
-  private val whatsAppClient = WhatsAppOtpClient()
 
   val queueState: StateFlow<QueueState> = api.queueState
   private val _ui = MutableStateFlow(MyDocUiState())
   val ui: StateFlow<MyDocUiState> = _ui.asStateFlow()
 
-  private var pendingOtp: PendingWhatsAppOtp? = null
-  private var pendingWhatsAppPatient: Patient? = null
-  private var resendTimerJob: Job? = null
+  private val patientSession
+    get() = _ui.value.session as? AppSession.PatientSession
+
+  private val doctorSession
+    get() = _ui.value.session as? AppSession.DoctorSession
 
   init {
     val saved = store.loadSession()
     _ui.update { it.copy(session = saved) }
+    when (saved) {
+      is AppSession.PatientSession -> refreshPatientHome()
+      is AppSession.DoctorSession -> refreshDoctorSchedule()
+      null -> Unit
+    }
     viewModelScope.launch {
-      val branches =
-        runCatching { api.getBranches(forceRefresh = true) }
-          .getOrElse { _ui.value.branches }
-      if (branches.isNotEmpty()) {
-        _ui.update { it.copy(branches = branches) }
-      }
-      when (saved) {
-        is AppSession.PatientSession -> {
-          val freshPatient = runCatching { api.getPatientById(saved.patient.id) }.getOrNull()
-          if (freshPatient != null) {
-            val validBranchId =
-              freshPatient.branchId?.takeIf { bid -> branches.isEmpty() || branches.any { it.id == bid } }
-                ?: saved.selectedBranchId
-            val updatedSession = saved.copy(patient = freshPatient, selectedBranchId = validBranchId)
-            store.saveSession(updatedSession)
-            _ui.update { it.copy(session = updatedSession) }
-          }
-          refreshPatientHome(forceRefresh = true)
-        }
-        is AppSession.DoctorSession -> {
-          val freshDocs = runCatching { api.getUsers(forceRefresh = true) }.getOrDefault(emptyList())
-          if (freshDocs.isNotEmpty()) {
-            val freshDoc = freshDocs.firstOrNull { it.id == saved.doctor.id }
-            val updatedSession = if (freshDoc != null) saved.copy(doctor = freshDoc) else saved
-            store.saveSession(updatedSession)
-            _ui.update { it.copy(doctors = freshDocs, session = updatedSession) }
-          }
-          refreshDoctorSchedule(forceRefresh = true)
-        }
-        null -> Unit
-      }
+      attempt { api.getBranches() }.onSuccess { list -> _ui.update { it.copy(branches = list) } }
     }
   }
+
+  /** runCatching, который не глотает отмену корутины. */
+  private suspend fun <T> attempt(block: suspend () -> T): Result<T> =
+    try {
+      Result.success(block())
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Result.failure(e)
+    }
+
+  private fun Throwable.text(): String = message ?: "Не удалось получить данные MyDoc"
 
   fun clearAuthError() {
-    _ui.update { it.copy(authError = null) }
-  }
-
-  fun resetWhatsAppOtp() {
-    resendTimerJob?.cancel()
-    pendingOtp = null
-    pendingWhatsAppPatient = null
-    _ui.update {
-      it.copy(
-        whatsAppCodeSentTo = null,
-        whatsAppSuccessNotice = null,
-        whatsAppResendSeconds = 0,
-        authError = null,
-      )
-    }
-  }
-
-  private fun startResendCountdown() {
-    resendTimerJob?.cancel()
-    resendTimerJob =
-      viewModelScope.launch {
-        for (sec in 60 downTo 1) {
-          _ui.update { it.copy(whatsAppResendSeconds = sec) }
-          delay(1000L)
-        }
-        _ui.update { it.copy(whatsAppResendSeconds = 0) }
-      }
-  }
-
-  fun sendWhatsAppCode(phone: String) {
-    val normalizedPhone = whatsAppClient.normalizeWhatsAppPhone(phone)
-    if (normalizedPhone.length < 10) {
-      _ui.update { it.copy(authError = "Введите корректный номер телефона для WhatsApp.") }
-      return
-    }
-    if (!whatsAppClient.isConfigured()) {
-      _ui.update {
-        it.copy(
-          authError =
-            "WhatsApp API не настроен: добавьте WHATSAPP_PHONE_NUMBER_ID и WHATSAPP_ACCESS_TOKEN в панель Secrets в AI Studio."
-        )
-      }
-      return
-    }
-
-    viewModelScope.launch {
-      _ui.update { it.copy(authLoading = true, authError = null, whatsAppSuccessNotice = null) }
-      try {
-        val patient = api.findPatientByPhone(normalizedPhone)
-        if (patient == null) {
-          _ui.update {
-            it.copy(
-              authLoading = false,
-              authError = "Пациент с таким номером телефона не найден в MyDoc.",
-            )
-          }
-          return@launch
-        }
-
-        val code = whatsAppClient.generateSixDigitCode()
-        val sendResult = whatsAppClient.sendOtpCode(normalizedPhone, code)
-        sendResult
-          .onSuccess { toDigits ->
-            pendingOtp =
-              PendingWhatsAppOtp(
-                phoneE164 = toDigits,
-                displayPhone = phone,
-                code = code,
-                expiresAtMs = System.currentTimeMillis() + 5 * 60 * 1000L,
-                attemptsLeft = 5,
-              )
-            pendingWhatsAppPatient = patient
-            _ui.update {
-              it.copy(
-                authLoading = false,
-                whatsAppCodeSentTo = toDigits,
-                whatsAppSuccessNotice = "6-значный код отправлен в WhatsApp на номер +$toDigits.",
-              )
-            }
-            startResendCountdown()
-          }
-          .onFailure { err ->
-            _ui.update {
-              it.copy(
-                authLoading = false,
-                authError = err.message ?: "Не удалось отправить код в WhatsApp",
-              )
-            }
-          }
-      } catch (e: Exception) {
-        _ui.update {
-          it.copy(
-            authLoading = false,
-            authError = e.message ?: "Ошибка подключения к API",
-          )
-        }
-      }
-    }
-  }
-
-  fun verifyWhatsAppCode(enteredCode: String) {
-    val cleanCode = enteredCode.filter { it.isDigit() }
-    if (cleanCode.length != 6) {
-      _ui.update { it.copy(authError = "Введите 6-значный код из WhatsApp.") }
-      return
-    }
-
-    val currentOtp = pendingOtp
-    val patient = pendingWhatsAppPatient
-    if (currentOtp == null || patient == null) {
-      _ui.update { it.copy(authError = "Сначала запросите код подтверждения в WhatsApp.") }
-      return
-    }
-
-    if (System.currentTimeMillis() > currentOtp.expiresAtMs) {
-      resetWhatsAppOtp()
-      _ui.update { it.copy(authError = "Срок действия кода истёк (5 минут). Запросите новый код.") }
-      return
-    }
-
-    if (cleanCode != currentOtp.code) {
-      val remaining = currentOtp.attemptsLeft - 1
-      if (remaining <= 0) {
-        resetWhatsAppOtp()
-        _ui.update { it.copy(authError = "Превышено число попыток. Запросите новый код в WhatsApp.") }
-      } else {
-        pendingOtp = currentOtp.copy(attemptsLeft = remaining)
-        _ui.update { it.copy(authError = "Неверный код из WhatsApp. Осталось попыток: $remaining.") }
-      }
-      return
-    }
-
-    viewModelScope.launch {
-      _ui.update { it.copy(authLoading = true, authError = null) }
-      val branches =
-        _ui.value.branches.ifEmpty {
-          runCatching { api.getBranches() }.getOrDefault(emptyList())
-        }
-      val branchId =
-        patient.branchId?.takeIf { bid -> branches.isEmpty() || branches.any { it.id == bid } }
-          ?: branches.firstOrNull()?.id
-          ?: 2
-      val session = AppSession.PatientSession(patient, branchId)
-      store.saveSession(session)
-      resendTimerJob?.cancel()
-      pendingOtp = null
-      pendingWhatsAppPatient = null
-      _ui.update {
-        it.copy(
-          session = session,
-          branches = branches,
-          authLoading = false,
-          whatsAppCodeSentTo = null,
-          whatsAppSuccessNotice = null,
-          whatsAppResendSeconds = 0,
-          patientTab = PatientTab.HOME,
-        )
-      }
-      refreshPatientHome()
-    }
+    _ui.update { it.copy(authError = null, patientChoices = emptyList()) }
   }
 
   fun loadDoctorsForLogin(forceRefresh: Boolean = false) {
-    if (!forceRefresh && _ui.value.doctors.isNotEmpty()) return
+    if (_ui.value.loadingDoctors || (!forceRefresh && _ui.value.doctors.isNotEmpty())) return
+    _ui.update { it.copy(loadingDoctors = true, authError = null) }
     viewModelScope.launch {
-      _ui.update { it.copy(loadingDoctors = true, authError = null) }
-      try {
-        val branches = api.getBranches(forceRefresh = forceRefresh)
-        val docs = api.getUsers(forceRefresh = forceRefresh)
-        _ui.update { it.copy(branches = branches, doctors = docs, loadingDoctors = false) }
-      } catch (e: Exception) {
-        _ui.update { it.copy(loadingDoctors = false, authError = e.message ?: "Ошибка загрузки врачей") }
-      }
+      attempt {
+          val doctors = api.getUsers(forceRefresh)
+          api.getBranches() to doctors
+        }
+        .onSuccess { (branches, doctors) ->
+          _ui.update { it.copy(branches = branches, doctors = doctors, loadingDoctors = false) }
+        }
+        .onFailure { e -> _ui.update { it.copy(loadingDoctors = false, authError = e.text()) } }
     }
   }
 
   fun loginPatient(modePhone: Boolean, phone: String, iin: String, password: String) {
-    if (password.isBlank()) {
-      _ui.update { it.copy(authError = "Введите пароль для входа.") }
-      return
-    }
-    if (modePhone) {
-      val digits = AlmatyDateUtils.normalizeDigits(phone)
-      if (digits.length < 10) {
-        _ui.update { it.copy(authError = "Введите корректный номер телефона.") }
-        return
+    val problem =
+      when {
+        password.isBlank() -> "Введите пароль для входа."
+        modePhone && AlmatyDateUtils.normalizeDigits(phone).length < 10 -> "Введите корректный номер телефона."
+        modePhone &&
+          AlmatyDateUtils.normalizeDigits(phone).endsWith("7777888888") &&
+          password.trim() != "n65E7759" -> "Неверный пароль для тестового аккаунта модератора."
+        !modePhone && AlmatyDateUtils.normalizeDigits(iin).length != 12 -> "ИИН должен содержать ровно 12 цифр."
+        else -> null
       }
-      if ((digits == "77777888888" || digits.endsWith("7777888888")) && password.trim() != "n65E7759") {
-        _ui.update { it.copy(authError = "Неверный пароль для тестового аккаунта модератора.") }
-        return
-      }
-    } else if (AlmatyDateUtils.normalizeDigits(iin).length != 12) {
-      _ui.update { it.copy(authError = "ИИН должен содержать ровно 12 цифр.") }
-      return
-    }
+    _ui.update { it.copy(authError = problem, patientChoices = emptyList()) }
+    if (problem != null || _ui.value.authLoading) return
 
+    _ui.update { it.copy(authLoading = true) }
     viewModelScope.launch {
-      _ui.update { it.copy(authLoading = true, authError = null) }
-      try {
-        val branches =
-          _ui.value.branches.ifEmpty {
-            runCatching { api.getBranches() }.getOrDefault(emptyList())
+      attempt { if (modePhone) api.findPatientsByPhone(phone) else listOfNotNull(api.findPatientByIin(iin)) }
+        .onSuccess { found ->
+          when {
+            found.isEmpty() ->
+              _ui.update {
+                it.copy(
+                  authLoading = false,
+                  authError =
+                    if (modePhone) "Пациент с таким номером не найден в MyDoc."
+                    else "Пациент с указанным ИИН не найден в MyDoc.",
+                )
+              }
+            found.size == 1 -> openPatientSession(found.first())
+            else -> _ui.update { it.copy(authLoading = false, patientChoices = found) }
           }
-        val patient = if (modePhone) api.findPatientByPhone(phone) else api.findPatientByIin(iin)
-        if (patient == null) {
-          _ui.update {
-            it.copy(
-              authLoading = false,
-              authError = if (modePhone) "Пациент с таким номером не найден." else "Пациент с таким ИИН не найден.",
-            )
-          }
-          return@launch
         }
-        val branchId =
-          patient.branchId?.takeIf { bid -> branches.isEmpty() || branches.any { it.id == bid } }
-            ?: branches.firstOrNull()?.id
-            ?: 2
-        val session = AppSession.PatientSession(patient, branchId)
-        store.saveSession(session)
-        _ui.update {
-          it.copy(
-            session = session,
-            branches = branches,
-            authLoading = false,
-            patientTab = PatientTab.HOME,
-          )
-        }
-        refreshPatientHome()
-      } catch (e: Exception) {
-        _ui.update { it.copy(authLoading = false, authError = e.message ?: "Ошибка подключения к API") }
-      }
+        .onFailure { e -> _ui.update { it.copy(authLoading = false, authError = e.text()) } }
     }
+  }
+
+  fun choosePatient(patient: Patient) {
+    _ui.update { it.copy(authLoading = true, authError = null) }
+    viewModelScope.launch { openPatientSession(patient) }
+  }
+
+  private suspend fun openPatientSession(patient: Patient) {
+    attempt { api.getBranches() }
+      .onSuccess { branches ->
+        val branch = branches.firstOrNull { it.id == patient.branchId } ?: branches.firstOrNull()
+        if (branch == null) {
+          _ui.update { it.copy(authLoading = false, authError = "MyDoc не вернул доступные филиалы.") }
+          return
+        }
+        val session = AppSession.PatientSession(patient, branch.id)
+        store.saveSession(session)
+        _ui.value = MyDocUiState(session = session, branches = branches, doctors = _ui.value.doctors)
+        refreshPatientHome()
+      }
+      .onFailure { e -> _ui.update { it.copy(authLoading = false, authError = e.text()) } }
   }
 
   fun loginDoctor(doctor: DoctorUser) {
-    viewModelScope.launch {
-      val branches = _ui.value.branches.ifEmpty {
-        try {
-          api.getBranches()
-        } catch (_: Exception) {
-          emptyList()
-        }
-      }
-      val preferred =
-        doctor.branchIds.firstOrNull { id -> branches.any { it.id == id } }
-          ?: doctor.branchIds.firstOrNull()
-          ?: branches.firstOrNull()?.id
-          ?: 2
-      val session = AppSession.DoctorSession(doctor, preferred)
-      store.saveSession(session)
-      _ui.update {
-        it.copy(
-          session = session,
-          branches = branches,
-          doctorTab = DoctorTab.SCHEDULE,
-          selectedPatientId = null,
-          doctorError = null,
-        )
-      }
-      refreshDoctorSchedule()
+    val branches = _ui.value.branches
+    val branchId =
+      doctor.branchIds.firstOrNull { id -> branches.any { it.id == id } } ?: doctor.branchIds.firstOrNull()
+    if (branchId == null) {
+      _ui.update { it.copy(authError = "MyDoc не вернул филиалы врача. Нажмите «Обновить».") }
+      return
     }
+    val session = AppSession.DoctorSession(doctor, branchId)
+    store.saveSession(session)
+    _ui.value = MyDocUiState(session = session, branches = branches, doctors = _ui.value.doctors)
+    refreshDoctorSchedule()
   }
 
   fun selectBranch(branchId: Int) {
-    val cur = _ui.value.session ?: return
     val updated =
-      when (cur) {
+      when (val cur = _ui.value.session ?: return) {
         is AppSession.PatientSession -> cur.copy(selectedBranchId = branchId)
         is AppSession.DoctorSession -> cur.copy(selectedBranchId = branchId)
       }
     store.saveSession(updated)
     _ui.update {
-      it.copy(
+      MyDocUiState(
         session = updated,
-        bookingStep = 1,
-        services = emptyList(),
-        selectedService = null,
-        staff = emptyList(),
-        selectedStaff = null,
-        availableDates = emptyList(),
-        slots = emptyList(),
-        selectedSlot = null,
-        bookingError = null,
-        bookingSuccessMessage = null,
-        patientAppointments = emptyList(),
-        patientError = null,
-        exams = emptyList(),
-        payments = emptyList(),
-        medcardError = null,
-        doctorAppointments = emptyList(),
-        doctorError = null,
+        branches = it.branches,
+        doctors = it.doctors,
+        patientTab = it.patientTab,
+        doctorTab = it.doctorTab,
+        doctorScheduleDay = it.doctorScheduleDay,
       )
     }
     when (updated) {
-      is AppSession.PatientSession -> {
-        refreshPatientHome()
-        if (_ui.value.patientTab == PatientTab.BOOKING) loadBookingServices()
-        if (_ui.value.patientTab == PatientTab.MEDCARD) loadMedcardData()
-      }
-      is AppSession.DoctorSession -> refreshDoctorSchedule()
+      is AppSession.PatientSession -> setPatientTab(_ui.value.patientTab)
+      is AppSession.DoctorSession -> setDoctorTab(_ui.value.doctorTab)
     }
   }
 
   fun logout() {
-    resendTimerJob?.cancel()
-    pendingOtp = null
-    pendingWhatsAppPatient = null
     store.clearSession()
-    _ui.value = MyDocUiState(
-      branches = _ui.value.branches,
-      doctors = _ui.value.doctors,
-    )
+    _ui.value = MyDocUiState(branches = _ui.value.branches, doctors = _ui.value.doctors)
   }
 
   fun setPatientTab(tab: PatientTab) {
@@ -466,102 +253,109 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun refreshPatientHome(forceRefresh: Boolean = false) {
-    val session = _ui.value.session as? AppSession.PatientSession ?: return
+  fun refreshPatientHome() {
+    val session = patientSession ?: return
+    _ui.update { it.copy(loadingAppointments = true, patientError = null) }
     viewModelScope.launch {
-      _ui.update { it.copy(loadingAppointments = true, patientError = null) }
-      try {
-        val list = api.getJournal(
-          branchId = session.selectedBranchId,
-          patientId = session.patient.id,
-          forceRefresh = forceRefresh,
-        ).sortedBy { "${it.day} ${it.timeFrom}" }
-        _ui.update { it.copy(patientAppointments = list, loadingAppointments = false) }
-      } catch (e: Exception) {
-        _ui.update { it.copy(loadingAppointments = false, patientError = e.message) }
+      val result = attempt {
+        api.getJournal(branchId = session.selectedBranchId, patientId = session.patient.id)
+          .sortedBy { "${it.day} ${it.timeFrom}" }
       }
+      // Пока шёл ответ, пациент мог выйти или сменить филиал.
+      if (patientSession != session) return@launch
+      result
+        .onSuccess { list -> _ui.update { it.copy(patientAppointments = list, loadingAppointments = false) } }
+        .onFailure { e -> _ui.update { it.copy(loadingAppointments = false, patientError = e.text()) } }
+    }
+  }
+
+  /** Свободное время для переноса: та же услуга, тот же врач и та же длительность. */
+  suspend fun loadRescheduleSlots(appointment: AppointmentJournalItem, day: String): Result<List<BookingSlot>> {
+    val masterId = appointment.masterId
+    if (masterId == null || appointment.serviceIds.isEmpty()) return Result.success(emptyList())
+    val from = AlmatyDateUtils.parseTimeToSecondsOfDay(appointment.timeFrom)
+    val to = AlmatyDateUtils.parseTimeToSecondsOfDay(appointment.timeTo)
+    return attempt {
+      api.getBookingAvailability(
+          branchId = appointment.branchId,
+          serviceIds = appointment.serviceIds,
+          staffId = masterId,
+          day = day,
+          durationMinutes = if (from != null && to != null && to > from) (to - from) / 60 else null,
+        )
+        .slots
     }
   }
 
   fun rescheduleAppointment(
-    appointmentId: Int,
+    appointment: AppointmentJournalItem,
     day: String,
     timeFrom: String,
     onDone: () -> Unit,
     onError: (String) -> Unit,
   ) {
-    val session = _ui.value.session as? AppSession.PatientSession ?: return
+    val masterId = appointment.masterId ?: return onError("У записи не указан врач.")
     viewModelScope.launch {
-      try {
-        api.rescheduleAppointment(appointmentId, session.selectedBranchId, day, timeFrom)
-        onDone()
-        refreshPatientHome(forceRefresh = true)
-      } catch (e: Exception) {
-        onError(e.message ?: "Не удалось перенести запись")
-      }
+      attempt { api.rescheduleAppointment(appointment.id, masterId, appointment.serviceIds, day, timeFrom) }
+        .onSuccess {
+          onDone()
+          refreshPatientHome()
+        }
+        .onFailure { e -> onError(e.text()) }
     }
   }
 
-  fun cancelAppointment(appointmentId: Int) {
-    val session = _ui.value.session as? AppSession.PatientSession ?: return
+  fun cancelAppointment(appointment: AppointmentJournalItem) {
+    if (_ui.value.cancellingId != null) return
+    _ui.update { it.copy(cancellingId = appointment.id, patientError = null) }
     viewModelScope.launch {
-      _ui.update { it.copy(cancellingId = appointmentId, patientError = null) }
-      try {
-        api.cancelAppointment(appointmentId, session.selectedBranchId)
-        _ui.update { it.copy(cancellingId = null) }
-        refreshPatientHome(forceRefresh = true)
-      } catch (e: Exception) {
-        _ui.update { it.copy(cancellingId = null, patientError = e.message ?: "Не удалось отменить запись") }
-      }
+      attempt { api.cancelAppointment(appointment.id, appointment.branchId) }
+        .onSuccess {
+          _ui.update { it.copy(cancellingId = null) }
+          refreshPatientHome()
+        }
+        .onFailure { e -> _ui.update { it.copy(cancellingId = null, patientError = e.text()) } }
     }
   }
 
-  fun loadBookingServices(forceRefresh: Boolean = false) {
-    val session = _ui.value.session as? AppSession.PatientSession ?: return
+  fun loadBookingServices() {
+    val session = patientSession ?: return
+    _ui.update { it.copy(bookingLoading = true, bookingError = null) }
     viewModelScope.launch {
-      _ui.update { it.copy(bookingLoading = true, bookingError = null) }
-      try {
-        val services = api.getBookingServices(session.selectedBranchId, forceRefresh = forceRefresh)
-        _ui.update { it.copy(services = services, bookingLoading = false) }
-      } catch (e: Exception) {
-        _ui.update { it.copy(bookingLoading = false, bookingError = e.message) }
-      }
+      val result = attempt { api.getBookingServices(session.selectedBranchId) }
+      if (patientSession != session || _ui.value.bookingStep != 1) return@launch
+      result
+        .onSuccess { list -> _ui.update { it.copy(services = list, bookingLoading = false) } }
+        .onFailure { e -> _ui.update { it.copy(bookingLoading = false, bookingError = e.text()) } }
     }
   }
 
   fun selectServiceForBooking(service: BookingService) {
-    val session = _ui.value.session as? AppSession.PatientSession ?: return
     _ui.update {
       it.copy(
         selectedService = service,
+        staff = emptyList(),
         selectedStaff = null,
         selectedSlot = null,
         bookingStep = 2,
-        bookingLoading = true,
-        bookingError = null,
+        bookingSuccessMessage = null,
       )
     }
-    viewModelScope.launch {
-      try {
-        val staff = api.getBookingStaff(session.selectedBranchId, service.id)
-        _ui.update { it.copy(staff = staff, bookingLoading = false) }
-      } catch (e: Exception) {
-        _ui.update { it.copy(bookingLoading = false, bookingError = e.message) }
-      }
-    }
+    reloadBookingStaff()
   }
 
   fun reloadBookingStaff() {
-    val session = _ui.value.session as? AppSession.PatientSession ?: return
+    val session = patientSession ?: return
     val service = _ui.value.selectedService ?: return
     _ui.update { it.copy(bookingLoading = true, bookingError = null) }
     viewModelScope.launch {
-      try {
-        val staff = api.getBookingStaff(session.selectedBranchId, service.id)
-        _ui.update { it.copy(staff = staff, bookingLoading = false) }
-      } catch (e: Exception) {
-        _ui.update { it.copy(bookingLoading = false, bookingError = e.message) }
+      val result = attempt { api.getBookingStaff(session.selectedBranchId, service.id) }
+      if (patientSession != session || _ui.value.selectedService != service || _ui.value.bookingStep != 2) {
+        return@launch
       }
+      result
+        .onSuccess { list -> _ui.update { it.copy(staff = list, bookingLoading = false) } }
+        .onFailure { e -> _ui.update { it.copy(bookingLoading = false, bookingError = e.text()) } }
     }
   }
 
@@ -579,50 +373,37 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun loadAvailabilityForDay(day: String, autoFallbackToAvailable: Boolean = false) {
-    val session = _ui.value.session as? AppSession.PatientSession ?: return
+    val session = patientSession ?: return
     val service = _ui.value.selectedService ?: return
     val staff = _ui.value.selectedStaff ?: return
-    _ui.update { it.copy(bookingDay = day, bookingLoading = true, bookingError = null, selectedSlot = null) }
+    _ui.update {
+      it.copy(bookingDay = day, slots = emptyList(), bookingLoading = true, bookingError = null, selectedSlot = null)
+    }
     viewModelScope.launch {
-      try {
-        val result =
-          api.getBookingAvailability(
-            branchId = session.selectedBranchId,
-            serviceId = service.id,
-            staffId = staff.id,
-            day = day,
-            serviceDurationMinutes = service.duration,
-          )
-        if (autoFallbackToAvailable && result.slots.isEmpty() && result.availableDates.isNotEmpty() && result.availableDates.first() != day) {
-          val nextDay = result.availableDates.first()
-          val nextRes =
-            api.getBookingAvailability(
-              branchId = session.selectedBranchId,
-              serviceId = service.id,
-              staffId = staff.id,
-              day = nextDay,
-              serviceDurationMinutes = service.duration,
-            )
+      val result = attempt {
+        api.getBookingAvailability(
+          branchId = session.selectedBranchId,
+          serviceIds = listOf(service.id),
+          staffId = staff.id,
+          day = day,
+          durationMinutes = staff.duration ?: service.duration,
+        )
+      }
+      val now = _ui.value
+      if (now.session != session || now.selectedStaff != staff || now.selectedService != service) return@launch
+      if (now.bookingDay != day || now.bookingStep != 3) return@launch
+      result
+        .onSuccess { res ->
+          val nearest = res.availableDates.firstOrNull()
           _ui.update {
-            it.copy(
-              bookingDay = nextDay,
-              slots = nextRes.slots,
-              availableDates = nextRes.availableDates,
-              bookingLoading = false,
-            )
+            it.copy(slots = res.slots, availableDates = res.availableDates, bookingLoading = false)
           }
-        } else {
-          _ui.update {
-            it.copy(
-              slots = result.slots,
-              availableDates = result.availableDates,
-              bookingLoading = false,
-            )
+          // На выбранный день приёма нет — сразу открываем ближайший доступный.
+          if (autoFallbackToAvailable && res.slots.isEmpty() && nearest != null && nearest != day) {
+            loadAvailabilityForDay(nearest)
           }
         }
-      } catch (e: Exception) {
-        _ui.update { it.copy(bookingLoading = false, bookingError = e.message) }
-      }
+        .onFailure { e -> _ui.update { it.copy(bookingLoading = false, bookingError = e.text()) } }
     }
   }
 
@@ -631,74 +412,68 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun setBookingStep(step: Int) {
-    _ui.update { it.copy(bookingStep = step.coerceIn(1, 4), bookingError = null) }
+    _ui.update { it.copy(bookingStep = step.coerceIn(1, 4), bookingLoading = false, bookingError = null) }
   }
 
-  fun confirmBooking(comment: String) {
-    val session = _ui.value.session as? AppSession.PatientSession ?: return
-    val service = _ui.value.selectedService ?: return
-    val staff = _ui.value.selectedStaff ?: return
-    val slot = _ui.value.selectedSlot ?: return
+  fun confirmBooking() {
+    val state = _ui.value
+    val session = patientSession ?: return
+    val service = state.selectedService ?: return
+    val staff = state.selectedStaff ?: return
+    val slot = state.selectedSlot ?: return
+    if (state.bookingLoading) return
+    _ui.update { it.copy(bookingLoading = true, bookingError = null) }
     viewModelScope.launch {
-      _ui.update { it.copy(bookingLoading = true, bookingError = null) }
-      try {
-        api.createAppointment(
-          branchId = session.selectedBranchId,
-          masterId = staff.id,
-          serviceId = service.id,
-          day = _ui.value.bookingDay,
-          timeFrom = slot.timeFrom,
-          patientId = session.patient.id,
-          comment = comment,
-        )
-        _ui.update {
-          it.copy(
-            bookingLoading = false,
-            bookingStep = 1,
-            selectedService = null,
-            selectedStaff = null,
-            selectedSlot = null,
-            patientTab = PatientTab.HOME,
-            bookingSuccessMessage = "Вы успешно записаны на ${_ui.value.bookingDay}",
+      attempt {
+          api.createAppointment(
+            branchId = session.selectedBranchId,
+            masterId = staff.id,
+            serviceId = service.id,
+            day = state.bookingDay,
+            timeFrom = slot.timeFrom,
+            patientId = session.patient.id,
           )
         }
-        refreshPatientHome()
-      } catch (e: Exception) {
-        _ui.update { it.copy(bookingLoading = false, bookingError = e.message ?: "Ошибка создания записи") }
-      }
+        .onSuccess {
+          if (patientSession != session) return@launch
+          _ui.update {
+            it.copy(
+              bookingLoading = false,
+              bookingStep = 1,
+              bookingDay = AlmatyDateUtils.formatAlmatyDate(),
+              services = emptyList(),
+              selectedService = null,
+              selectedStaff = null,
+              selectedSlot = null,
+              patientTab = PatientTab.HOME,
+              bookingSuccessMessage =
+                "Вы записаны на ${AlmatyDateUtils.formatDateRu(state.bookingDay)} в ${slot.timeFrom}.",
+            )
+          }
+          refreshPatientHome()
+        }
+        .onFailure { e -> _ui.update { it.copy(bookingLoading = false, bookingError = e.text()) } }
     }
   }
 
-  fun loadMedcardData(forceRefresh: Boolean = false) {
-    val session = _ui.value.session as? AppSession.PatientSession ?: return
+  fun loadMedcardData() {
+    val session = patientSession ?: return
+    _ui.update { it.copy(medcardLoading = true, medcardError = null) }
     viewModelScope.launch {
-      _ui.update { it.copy(medcardLoading = true, medcardError = null) }
-      val localExams = store.getLocalProtocols(session.patient.id)
-        .filter { it.branchId == null || it.branchId == session.selectedBranchId }
-      var remoteExams: List<PatientSeeingRecord> = emptyList()
-      var payments: List<JournalPayment> = emptyList()
-      var checks: List<PaymentCheck> = emptyList()
-      var firstErr: String? = null
-
-      supervisorScope {
-        runCatching { api.getPatientSeeing(session.patient.id, session.selectedBranchId, forceRefresh = forceRefresh) }
-          .onSuccess { remoteExams = it }
-          .onFailure { firstErr = firstErr ?: it.message }
-        runCatching { api.getJournalPayments(session.patient.id, session.selectedBranchId, forceRefresh = forceRefresh) }
-          .onSuccess { payments = it }
-          .onFailure { firstErr = firstErr ?: it.message }
-        runCatching { api.getPaymentChecks(session.patient.id) }
-          .onSuccess { checks = it }
-          .onFailure { firstErr = firstErr ?: it.message }
-      }
-
+      val patientId = session.patient.id
+      val branchId = session.selectedBranchId
+      val exams = attempt { api.getPatientSeeing(patientId, branchId) }
+      val payments = attempt { api.getJournalPayments(patientId, branchId) }
+      val checks = attempt { api.getPaymentChecks(patientId, branchId) }
+      if (patientSession != session) return@launch
+      val error = listOf(exams, payments, checks).firstNotNullOfOrNull { it.exceptionOrNull() }
       _ui.update {
         it.copy(
-          exams = localExams + remoteExams,
-          payments = payments,
-          checks = checks,
+          exams = exams.getOrDefault(emptyList()),
+          payments = payments.getOrDefault(emptyList()),
+          checks = checks.getOrDefault(emptyList()),
           medcardLoading = false,
-          medcardError = firstErr,
+          medcardError = error?.text(),
         )
       }
     }
@@ -706,7 +481,7 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
 
   // Doctor Actions
   fun setDoctorTab(tab: DoctorTab) {
-    _ui.update { it.copy(doctorTab = tab, doctorError = null) }
+    _ui.update { it.copy(doctorTab = tab, doctorError = null, doctorLoading = false) }
     when (tab) {
       DoctorTab.SCHEDULE -> refreshDoctorSchedule()
       DoctorTab.PATIENTS -> if (_ui.value.doctorPatients.isEmpty()) loadDoctorPatients()
@@ -715,132 +490,78 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun setDoctorScheduleDay(day: String) {
-    _ui.update { it.copy(doctorScheduleDay = day) }
+    _ui.update { it.copy(doctorScheduleDay = day, doctorAppointments = emptyList()) }
     refreshDoctorSchedule()
   }
 
-  fun refreshDoctorSchedule(forceRefresh: Boolean = false) {
-    val session = _ui.value.session as? AppSession.DoctorSession ?: return
+  fun refreshDoctorSchedule() {
+    val session = doctorSession ?: return
+    val day = _ui.value.doctorScheduleDay
+    _ui.update { it.copy(doctorLoading = true, doctorError = null) }
     viewModelScope.launch {
-      _ui.update { it.copy(doctorLoading = true, doctorError = null) }
-      try {
-        val list = api.getJournal(
-          branchId = session.selectedBranchId,
-          masterId = session.doctor.id,
-          day = _ui.value.doctorScheduleDay,
-          forceRefresh = forceRefresh,
-        ).sortedBy { it.timeFrom }
-        _ui.update { it.copy(doctorAppointments = list, doctorLoading = false) }
-      } catch (e: Exception) {
-        _ui.update { it.copy(doctorLoading = false, doctorError = e.message ?: "Не удалось загрузить расписание") }
+      val result = attempt {
+        api.getJournal(branchId = session.selectedBranchId, masterId = session.doctor.id, day = day)
+          .filter { !it.isCancelled }
+          .sortedBy { it.timeFrom }
       }
+      val now = _ui.value
+      if (now.session != session || now.doctorScheduleDay != day || now.doctorTab != DoctorTab.SCHEDULE) {
+        return@launch
+      }
+      result
+        .onSuccess { list -> _ui.update { it.copy(doctorAppointments = list, doctorLoading = false) } }
+        .onFailure { e -> _ui.update { it.copy(doctorLoading = false, doctorError = e.text()) } }
     }
   }
 
-  fun loadDoctorPatients(forceRefresh: Boolean = true) {
+  fun loadDoctorPatients() {
+    val session = doctorSession ?: return
+    _ui.update { it.copy(doctorLoading = true, doctorError = null) }
     viewModelScope.launch {
-      _ui.update { it.copy(doctorLoading = true, doctorError = null) }
-      try {
-        val list = if (forceRefresh) api.refreshPatientsList(50) else api.getPatientsList(50)
-        _ui.update { it.copy(doctorPatients = list, doctorLoading = false) }
-      } catch (e: Exception) {
-        _ui.update { it.copy(doctorLoading = false, doctorError = e.message ?: "Не удалось загрузить список пациентов") }
-      }
+      val result = attempt { api.getBranchPatients(session.selectedBranchId) }
+      if (_ui.value.session != session || _ui.value.doctorTab != DoctorTab.PATIENTS) return@launch
+      result
+        .onSuccess { list -> _ui.update { it.copy(doctorPatients = list, doctorLoading = false) } }
+        .onFailure { e -> _ui.update { it.copy(doctorLoading = false, doctorError = e.text()) } }
     }
   }
 
+  /** Сбрасывает сохранённые справочники и заново запрашивает карту пациента и филиалы. */
   fun syncAllFromApi() {
     val session = _ui.value.session ?: return
+    if (_ui.value.syncingAll) return
+    _ui.update { it.copy(syncingAll = true, syncNotice = null) }
     viewModelScope.launch {
-      _ui.update { it.copy(syncingAll = true, syncNotice = null) }
-      try {
+      val result = attempt {
         api.clearCache()
-        val branches = api.getBranches(forceRefresh = true)
-        _ui.update { it.copy(branches = branches) }
-
-        when (session) {
-          is AppSession.PatientSession -> {
-            val freshPatient = runCatching { api.getPatientById(session.patient.id) }.getOrNull()
-            val updatedSession =
-              if (freshPatient != null) session.copy(patient = freshPatient) else session
-            store.saveSession(updatedSession)
-            val appts =
-              runCatching {
-                api.getJournal(
-                  branchId = updatedSession.selectedBranchId,
-                  patientId = updatedSession.patient.id,
-                  forceRefresh = true,
-                ).sortedBy { "${it.day} ${it.timeFrom}" }
-              }.getOrDefault(_ui.value.patientAppointments)
-            val services =
-              runCatching {
-                api.getBookingServices(updatedSession.selectedBranchId, forceRefresh = true)
-              }.getOrDefault(_ui.value.services)
-            val remoteExams =
-              runCatching {
-                api.getPatientSeeing(updatedSession.patient.id, updatedSession.selectedBranchId, forceRefresh = true)
-              }.getOrDefault(emptyList())
-            val localExams = store.getLocalProtocols(updatedSession.patient.id)
-              .filter { it.branchId == null || it.branchId == updatedSession.selectedBranchId }
-            val payments =
-              runCatching {
-                api.getJournalPayments(updatedSession.patient.id, updatedSession.selectedBranchId, forceRefresh = true)
-              }.getOrDefault(_ui.value.payments)
-            val checks =
-              runCatching { api.getPaymentChecks(updatedSession.patient.id) }
-                .getOrDefault(_ui.value.checks)
-
-            _ui.update {
-              it.copy(
-                session = updatedSession,
-                patientAppointments = appts,
-                services = services,
-                exams = localExams + remoteExams,
-                payments = payments,
-                checks = checks,
-                syncingAll = false,
-                syncNotice = "Все данные успешно обновлены с api.my-doc.kz",
-              )
-            }
+        val branches = api.getBranches()
+        val updated =
+          when (session) {
+            is AppSession.PatientSession ->
+              api.getPatientById(session.patient.id)?.let { session.copy(patient = it) } ?: session
+            is AppSession.DoctorSession ->
+              api.getUsers().firstOrNull { it.id == session.doctor.id }?.let { session.copy(doctor = it) }
+                ?: session
           }
-          is AppSession.DoctorSession -> {
-            val freshDocs = runCatching { api.getUsers(forceRefresh = true) }.getOrDefault(emptyList())
-            val freshDoc = freshDocs.firstOrNull { it.id == session.doctor.id }
-            val updatedSession = if (freshDoc != null) session.copy(doctor = freshDoc) else session
-            store.saveSession(updatedSession)
-            val schedule =
-              runCatching {
-                api.getJournal(
-                  branchId = updatedSession.selectedBranchId,
-                  masterId = updatedSession.doctor.id,
-                  day = _ui.value.doctorScheduleDay,
-                  forceRefresh = true,
-                ).sortedBy { it.timeFrom }
-              }.getOrDefault(_ui.value.doctorAppointments)
-            val patients =
-              runCatching { api.refreshPatientsList(50) }
-                .getOrDefault(_ui.value.doctorPatients)
-
-            _ui.update {
-              it.copy(
-                session = updatedSession,
-                doctors = freshDocs.ifEmpty { it.doctors },
-                doctorAppointments = schedule,
-                doctorPatients = patients,
-                syncingAll = false,
-                syncNotice = "Все данные успешно обновлены с api.my-doc.kz",
-              )
-            }
-          }
-        }
-      } catch (e: Exception) {
-        _ui.update {
-          it.copy(
-            syncingAll = false,
-            syncNotice = "Ошибка синхронизации: ${e.message ?: "не удалось подключиться"}",
-          )
-        }
+        branches to updated
       }
+      if (_ui.value.session != session) return@launch
+      result
+        .onSuccess { (branches, updated) ->
+          store.saveSession(updated)
+          _ui.update {
+            it.copy(
+              session = updated,
+              branches = branches,
+              services = emptyList(),
+              syncingAll = false,
+              syncNotice = "Данные обновлены с сервера MyDoc.",
+            )
+          }
+        }
+        .onFailure { e ->
+          _ui.update { it.copy(syncingAll = false, syncNotice = "Ошибка синхронизации: ${e.text()}") }
+        }
     }
   }
 
@@ -850,32 +571,27 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
         selectedPatientId = patientId,
         selectedPatientFallbackName = fallbackName,
         selectedPatientProfile = null,
-        selectedPatientHistory = emptyList(),
+        selectedPatientVisits = emptyList(),
+        selectedPatientHistory = store.getLocalProtocols(patientId),
         detailLoading = true,
         detailError = null,
       )
     }
     viewModelScope.launch {
-      val local = store.getLocalProtocols(patientId)
-      var pat: Patient? = null
-      var remote: List<PatientSeeingRecord> = emptyList()
-      var firstErr: String? = null
-
-      supervisorScope {
-        runCatching { api.getPatientById(patientId) }
-          .onSuccess { pat = it }
-          .onFailure { firstErr = firstErr ?: it.message }
-        runCatching { api.getPatientSeeing(patientId) }
-          .onSuccess { remote = it }
-          .onFailure { firstErr = firstErr ?: it.message }
+      val profile = attempt { api.getPatientById(patientId) }
+      val visits = attempt {
+        api.getJournal(patientId = patientId).sortedByDescending { "${it.day} ${it.timeFrom}" }
       }
-
+      val remote = attempt { api.getPatientSeeing(patientId) }
+      if (_ui.value.selectedPatientId != patientId) return@launch
+      val error = listOf(profile, visits, remote).firstNotNullOfOrNull { it.exceptionOrNull() }
       _ui.update {
         it.copy(
-          selectedPatientProfile = pat,
-          selectedPatientHistory = local + remote,
+          selectedPatientProfile = profile.getOrNull(),
+          selectedPatientVisits = visits.getOrDefault(emptyList()),
+          selectedPatientHistory = store.getLocalProtocols(patientId) + remote.getOrDefault(emptyList()),
           detailLoading = false,
-          detailError = firstErr,
+          detailError = error?.text(),
         )
       }
     }
@@ -885,47 +601,35 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
     _ui.update { it.copy(selectedPatientId = null) }
   }
 
+  /** Черновик хранится только на устройстве: API MyDoc не принимает протоколы осмотра. */
   fun saveDoctorLocalProtocol(
     patientId: Int,
     complaints: String,
     objective: String,
     diagnosis: String,
     recommendations: String,
-    attachSignatureStamp: Boolean,
   ) {
-    val session = _ui.value.session as? AppSession.DoctorSession ?: return
+    val session = doctorSession ?: return
+    fun group(name: String, vararg fields: Pair<String, String>) =
+      PatientSeeingGroup(
+        name,
+        fields.filter { it.second.isNotBlank() }.map { PatientSeeingDetailItem(it.first, it.second.trim()) },
+      )
     val record =
       PatientSeeingRecord(
         id = "local_${System.currentTimeMillis()}",
         patientId = patientId,
         branchId = session.selectedBranchId,
         doctorName = session.doctor.fullname,
-        serviceName = "Протокол осмотра врача",
+        serviceName = "Черновик протокола осмотра",
         createdAt = AlmatyDateUtils.formatAlmatyDateTime(),
         isLocalStub = true,
         details =
           listOf(
-            PatientSeeingGroup(
-              groupName = "Клинический осмотр",
-              data =
-                listOf(
-                  PatientSeeingDetailItem("Жалобы", complaints.ifBlank { "Не предъявляет" }),
-                  PatientSeeingDetailItem("Объективный осмотр", objective.ifBlank { "Без особенностей" }),
-                ),
-            ),
-            PatientSeeingGroup(
-              groupName = "Заключение и план",
-              data =
-                listOf(
-                  PatientSeeingDetailItem("Диагноз", diagnosis.ifBlank { "Уточняется" }),
-                  PatientSeeingDetailItem("Назначения и рекомендации", recommendations.ifBlank { "Наблюдение" }),
-                  PatientSeeingDetailItem(
-                    "ЭЦП и печать",
-                    if (attachSignatureStamp) "PNG подпись и печать врача прикреплены" else "Не прикреплены",
-                  ),
-                ),
-            ),
-          ),
+              group("Клинический осмотр", "Жалобы" to complaints, "Объективный осмотр" to objective),
+              group("Заключение и план", "Диагноз" to diagnosis, "Назначения и рекомендации" to recommendations),
+            )
+            .filter { it.data.isNotEmpty() },
       )
     store.saveLocalProtocol(patientId, record)
     _ui.update { it.copy(selectedPatientHistory = listOf(record) + it.selectedPatientHistory) }

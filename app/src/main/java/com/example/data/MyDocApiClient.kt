@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import androidx.annotation.VisibleForTesting
 import com.example.model.AppointmentJournalItem
 import com.example.model.BookingService
 import com.example.model.BookingSlot
@@ -13,23 +14,27 @@ import com.example.model.PatientSeeingDetailItem
 import com.example.model.PatientSeeingGroup
 import com.example.model.PatientSeeingRecord
 import com.example.model.PaymentCheck
-import com.example.model.UserPosition
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 
 data class QueueState(
   val isSyncing: Boolean = false,
@@ -41,729 +46,497 @@ data class BookingAvailabilityResult(
   val availableDates: List<String>,
 )
 
+/** Значение поля или пустая строка: org.json превращает JSON null в строку "null". */
+private fun JSONObject.str(key: String): String = if (isNull(key)) "" else optString(key).trim()
+
+private fun JSONObject.firstStr(vararg keys: String): String =
+  keys.firstNotNullOfOrNull { key -> str(key).ifBlank { null } }.orEmpty()
+
+private fun JSONObject.int(key: String): Int? = str(key).toDoubleOrNull()?.toInt()
+
+private fun JSONObject.long(key: String): Long? = str(key).toDoubleOrNull()?.toLong()
+
+private fun JSONObject.double(key: String): Double? = str(key).toDoubleOrNull()
+
+private fun JSONArray.objects(): List<JSONObject> = List(length()) { optJSONObject(it) }.filterNotNull()
+
 class MyDocApiClient(context: Context) {
   companion object {
     private const val BASE_URL = "https://api.my-doc.kz/api"
     private const val API_TOKEN = "test-hkt-4c3a-8f1e-5d7c-9a2b4e6fqwee"
     private const val MIN_INTERVAL_MS = 2100L
-    private const val CACHE_TTL_MS = 2 * 60 * 1000L
+    // Справочники меняются редко; записи, пациенты и осмотры не кэшируются.
+    private const val CACHE_TTL_MS = 6 * 60 * 60 * 1000L
+    private const val PAGE_LIMIT = 100
+    private const val MAX_PAGES = 20
+    private const val MAX_PATIENT_LOOKUPS = 15
+    private val NON_MEDICAL_POSITION = Regex("^(администратор|оператор)", RegexOption.IGNORE_CASE)
+    private val HHMM = Regex("^\\d{2}:\\d{2}$")
+
+    /** Подмена сети в тестах: тесты не должны создавать записи в клинике. */
+    @VisibleForTesting
+    @Volatile
+    var testInterceptor: Interceptor? = null
   }
 
-  private val prefs = context.getSharedPreferences("mydoc_api_cache_v4", Context.MODE_PRIVATE)
+  private val prefs = context.getSharedPreferences("mydoc_api_cache_v5", Context.MODE_PRIVATE)
 
-  fun clearCache() {
-    prefs.edit().clear().apply()
-  }
   private val httpClient =
     OkHttpClient.Builder()
       .connectTimeout(20, TimeUnit.SECONDS)
       .readTimeout(20, TimeUnit.SECONDS)
+      .apply { testInterceptor?.let { addInterceptor(it) } }
       .build()
 
+  // Повтор POST после обрыва связи мог бы создать вторую запись.
+  private val writeClient = httpClient.newBuilder().retryOnConnectionFailure(false).build()
+
   private val queueMutex = Mutex()
+  private val cacheLocks = ConcurrentHashMap<String, Mutex>()
+  private val knownPatients = ConcurrentHashMap<Int, Patient>()
   private var lastRequestAtMs = 0L
   private val _queueState = MutableStateFlow(QueueState())
   val queueState: StateFlow<QueueState> = _queueState.asStateFlow()
 
+  fun clearCache() {
+    prefs.edit().clear().apply()
+    knownPatients.clear()
+  }
+
+  private fun changePending(delta: Int) {
+    _queueState.update {
+      val count = (it.pendingCount + delta).coerceAtLeast(0)
+      QueueState(isSyncing = count > 0, pendingCount = count)
+    }
+  }
+
+  /** Общая очередь: MyDoc принимает не больше одного запроса примерно в две секунды. */
   private suspend fun queuedRequest(
     path: String,
     method: String = "GET",
     bodyJson: JSONObject? = null,
   ): String {
-    _queueState.value = QueueState(isSyncing = true, pendingCount = _queueState.value.pendingCount + 1)
+    changePending(1)
     return try {
       queueMutex.withLock {
-        val now = System.currentTimeMillis()
-        val elapsed = now - lastRequestAtMs
-        if (lastRequestAtMs > 0L && elapsed < MIN_INTERVAL_MS) {
-          delay(MIN_INTERVAL_MS - elapsed)
+        val elapsed = System.currentTimeMillis() - lastRequestAtMs
+        if (elapsed in 0 until MIN_INTERVAL_MS) delay(MIN_INTERVAL_MS - elapsed)
+        try {
+          withContext(Dispatchers.IO) { execute(path, method, bodyJson) }
+        } finally {
+          lastRequestAtMs = System.currentTimeMillis()
         }
-        lastRequestAtMs = System.currentTimeMillis()
-        val result =
-          withContext(Dispatchers.IO) {
-            val builder =
-              Request.Builder()
-                .url("$BASE_URL$path")
-                .addHeader("Authorization", API_TOKEN)
-                .addHeader("Accept", "application/json")
-            if (bodyJson != null) {
-              val mediaType = "application/json; charset=utf-8".toMediaType()
-              builder.method(method, bodyJson.toString().toRequestBody(mediaType))
-            } else if (method == "DELETE") {
-              builder.delete()
-            } else {
-              builder.get()
-            }
-            httpClient.newCall(builder.build()).execute().use { response ->
-              val rawText = response.body?.string().orEmpty()
-              if (!response.isSuccessful) {
-                val msg =
-                  try {
-                    val obj = JSONObject(rawText)
-                    obj.optString("Error").ifBlank {
-                      obj.optString("message").ifBlank {
-                        obj.optString("error").ifBlank { "HTTP ${response.code}" }
-                      }
-                    }
-                  } catch (_: Exception) {
-                    "HTTP ${response.code}: ${response.message}"
-                  }
-                throw IllegalStateException(msg)
-              }
-              if (rawText.trim().startsWith("{")) {
-                val obj = JSONObject(rawText)
-                if (obj.has("IsSuccess") && !obj.optBoolean("IsSuccess", true)) {
-                  val err = obj.optString("Error").ifBlank { "Ошибка API MyDoc" }
-                  throw IllegalStateException(err)
-                }
-              }
-              rawText
-            }
-          }
-        lastRequestAtMs = System.currentTimeMillis()
-        result
       }
     } finally {
-      val remaining = (_queueState.value.pendingCount - 1).coerceAtLeast(0)
-      _queueState.value = QueueState(isSyncing = remaining > 0, pendingCount = remaining)
+      changePending(-1)
     }
   }
 
-  private suspend fun getCachedRaw(key: String, path: String, forceRefresh: Boolean): String {
-    if (!forceRefresh) {
-      val savedAt = prefs.getLong("${key}_ts", 0L)
-      val cached = prefs.getString("${key}_val", null)
-      if (cached != null && System.currentTimeMillis() - savedAt < CACHE_TTL_MS) {
-        return cached
+  private fun execute(path: String, method: String, bodyJson: JSONObject?): String {
+    val request =
+      Request.Builder()
+        .url("$BASE_URL$path")
+        .addHeader("Authorization", API_TOKEN)
+        .addHeader("Accept", "application/json")
+        .method(method, bodyJson?.toString()?.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        .build()
+    val client = if (method == "GET") httpClient else writeClient
+    val (code, text) =
+      try {
+        client.newCall(request).execute().use { it.code to it.body?.string().orEmpty() }
+      } catch (_: IOException) {
+        throw IllegalStateException(
+          if (method == "GET") {
+            "Нет связи с сервером MyDoc. Проверьте интернет и нажмите «Обновить»."
+          } else {
+            "Нет ответа от сервера MyDoc. Обновите список записей, прежде чем повторять действие."
+          }
+        )
       }
+    val obj = if (text.trim().startsWith("{")) runCatching { JSONObject(text) }.getOrNull() else null
+    if (code !in 200..299) {
+      throw IllegalStateException(
+        obj?.firstStr("Error", "message", "error", "detail")?.ifBlank { null } ?: "Ошибка MyDoc: HTTP $code"
+      )
     }
-    val fresh = queuedRequest(path)
-    prefs.edit().putLong("${key}_ts", System.currentTimeMillis()).putString("${key}_val", fresh).apply()
-    return fresh
+    if (obj != null && obj.has("IsSuccess") && !obj.optBoolean("IsSuccess", true)) {
+      throw IllegalStateException(obj.str("Error").ifBlank { "Ошибка API MyDoc" })
+    }
+    return text
   }
 
   private fun unwrapDataNode(raw: String): Any? {
-    if (raw.isBlank()) return null
     val trimmed = raw.trim()
     return try {
       if (trimmed.startsWith("[")) {
         JSONArray(trimmed)
       } else {
         val obj = JSONObject(trimmed)
-        obj.opt("Data")
-          ?: obj.opt("data")
-          ?: obj.opt("items")
-          ?: obj.opt("results")
-          ?: obj.opt("list")
-          ?: obj
+        listOf("Data", "data", "items", "results", "list").firstNotNullOfOrNull { key ->
+          if (obj.isNull(key)) null else obj.opt(key)
+        } ?: obj
       }
     } catch (_: Exception) {
       null
     }
   }
 
-  private fun extractJsonArray(raw: String): JSONArray {
-    return when (val node = unwrapDataNode(raw)) {
-      is JSONArray -> node
-      is JSONObject -> {
-        val nested =
-          node.optJSONArray("Data")
-            ?: node.optJSONArray("data")
-            ?: node.optJSONArray("items")
-            ?: node.optJSONArray("services")
-            ?: node.optJSONArray("slots")
-            ?: node.optJSONArray("list")
-        when {
-          nested != null -> nested
-          node.has("id") || node.has("cl_id") || node.has("patient_id") -> JSONArray().apply { put(node) }
-          else -> JSONArray()
-        }
-      }
-      else -> JSONArray()
+  private fun extractRows(raw: String): List<JSONObject> =
+    when (val node = unwrapDataNode(raw)) {
+      is JSONArray -> node.objects()
+      is JSONObject ->
+        listOf("Data", "data", "items", "services", "slots", "list")
+          .firstNotNullOfOrNull { node.optJSONArray(it) }
+          ?.objects()
+          ?: if (node.has("id") || node.has("cl_id") || node.has("patient_id")) listOf(node) else emptyList()
+      else -> emptyList()
     }
+
+  private fun encode(value: Any): String = URLEncoder.encode(value.toString(), "UTF-8")
+
+  /** Загружает все страницы списка: и курсорную, и постраничную разбивку MyDoc. */
+  private suspend fun fetchAll(path: String, vararg params: Pair<String, Any?>): List<JSONObject> {
+    val rows = mutableListOf<JSONObject>()
+    var cursor: String? = null
+    var page = 1
+    for (i in 0 until MAX_PAGES) {
+      val parts = mutableListOf<String>()
+      params.forEach { (key, value) -> if (value != null) parts.add("$key=${encode(value)}") }
+      parts.add("limit=$PAGE_LIMIT")
+      if (cursor != null) parts.add("cursor=${encode(cursor)}") else if (page > 1) parts.add("page=$page")
+      val raw = queuedRequest("$path?${parts.joinToString("&")}")
+      rows += extractRows(raw)
+      val pagination =
+        if (raw.trim().startsWith("{")) JSONObject(raw).optJSONObject("Pagination") else null
+      val nextCursor = pagination?.str("NextCursor").orEmpty()
+      if (pagination?.optBoolean("HasMore") == true && nextCursor.isNotEmpty()) {
+        cursor = nextCursor
+      } else if ((pagination?.int("TotalPages") ?: 0) > page) {
+        page += 1
+      } else {
+        break
+      }
+    }
+    return rows
   }
 
-  private fun mapPatient(obj: JSONObject): Patient {
-    val fio =
-      obj.optString("fio").ifBlank {
-        obj.optString("fullname").ifBlank {
-          obj.optString("full_name").ifBlank {
-            listOf(obj.optString("surname"), obj.optString("name"), obj.optString("patronymic"))
-              .filter { it.isNotBlank() }
-              .joinToString(" ")
-              .ifBlank { "Пациент #${obj.optInt("id")}" }
+  /** Параллельные экраны ждут один запрос справочника, а не дублируют его в очереди. */
+  private suspend fun cachedRows(
+    key: String,
+    forceRefresh: Boolean,
+    fetch: suspend () -> List<JSONObject>,
+  ): List<JSONObject> =
+    cacheLocks.getOrPut(key) { Mutex() }.withLock {
+      readCache(key)?.takeIf { !forceRefresh }
+        ?: fetch().also { fresh ->
+          // Пустой справочник не запоминаем: иначе сбой держался бы до конца срока кэша.
+          if (fresh.isNotEmpty()) {
+            prefs.edit()
+              .putLong("${key}_ts", System.currentTimeMillis())
+              .putString("${key}_val", JSONArray(fresh).toString())
+              .apply()
           }
         }
+    }
+
+  private fun readCache(key: String): List<JSONObject>? {
+    if (System.currentTimeMillis() - prefs.getLong("${key}_ts", 0L) >= CACHE_TTL_MS) return null
+    val cached = prefs.getString("${key}_val", null) ?: return null
+    return runCatching { JSONArray(cached).objects() }.getOrNull()
+  }
+
+  private fun mapPatient(o: JSONObject): Patient {
+    val id = o.int("id") ?: o.int("cl_id") ?: o.int("patient_id") ?: 0
+    val fio =
+      o.firstStr("fio", "fullname", "full_name").ifBlank {
+        listOf(o.str("surname"), o.str("name"), o.str("patronymic"))
+          .filter { it.isNotBlank() }
+          .joinToString(" ")
+          .ifBlank { "Пациент #$id" }
       }
-    val id = obj.optInt("id", obj.optInt("cl_id", obj.optInt("patient_id", 0)))
     return Patient(
       id = id,
-      fio = fio.trim(),
-      phone = obj.optString("phone").ifBlank { obj.optString("mobile") },
-      iin = obj.optString("iin").ifBlank { obj.optString("pin") },
-      branchId = if (obj.has("branch_id") && !obj.isNull("branch_id")) obj.optInt("branch_id") else null,
+      fio = fio,
+      phone = o.firstStr("phone", "mobile", "tel"),
+      iin = o.firstStr("iin", "pin"),
+      branchId = o.int("branch_id")?.takeIf { it > 0 },
+      birthDate = o.firstStr("dob", "birth_date").ifBlank { null },
     )
   }
 
-  suspend fun getBranches(forceRefresh: Boolean = false): List<Branch> {
-    val raw = getCachedRaw("branches", "/branches", forceRefresh)
-    val arr = extractJsonArray(raw)
-    return List(arr.length()) { i ->
-      val o = arr.getJSONObject(i)
-      val id = o.optInt("id", o.optInt("branch_id", i + 1))
+  suspend fun getBranches(forceRefresh: Boolean = false): List<Branch> =
+    cachedRows("branches", forceRefresh) { extractRows(queuedRequest("/branches")) }.map { o ->
+      val id = o.int("id") ?: 0
       Branch(
         id = id,
-        name = o.optString("name").ifBlank { o.optString("title").ifBlank { "Филиал #$id" } },
-        address = o.optString("address").ifBlank { o.optString("short_name").ifBlank { null } },
-        phone = o.optString("phone").ifBlank { null },
+        name = o.firstStr("name", "title").ifBlank { "Филиал #$id" },
+        address = o.firstStr("address", "short_name").ifBlank { null },
+        phone = o.str("phone").ifBlank { null },
       )
     }
-  }
 
-  suspend fun getPositionsMap(forceRefresh: Boolean = false): Map<Int, String> {
-    return try {
-      val raw = getCachedRaw("positions", "/positions", forceRefresh)
-      val arr = extractJsonArray(raw)
-      buildMap {
-        for (i in 0 until arr.length()) {
-          val o = arr.getJSONObject(i)
-          val id = o.optInt("id")
-          val name = o.optString("name")
-          if (id > 0 && name.isNotBlank()) put(id, name)
+  /**
+   * Врачи клиник. /compilereviews отдаёт действующих сотрудников, которые ведут приём
+   * в конкретном филиале, вместе с должностью. /userpositions не подходит: второй
+   * филиал в нём отсутствует, хотя врачи там принимают.
+   */
+  suspend fun getUsers(forceRefresh: Boolean = false): List<DoctorUser> {
+    val rows =
+      cachedRows("doctors", forceRefresh) {
+        getBranches(forceRefresh).flatMap { branch ->
+          extractRows(queuedRequest("/compilereviews?branch_id=${branch.id}")).map { o ->
+            JSONObject()
+              .put("id", o.int("id") ?: 0)
+              .put("fullname", o.str("fullname"))
+              .put("position", o.str("position"))
+              .put("branch_id", branch.id)
+          }
         }
       }
-    } catch (_: Exception) {
-      emptyMap()
-    }
-  }
-
-  suspend fun getUserPositions(forceRefresh: Boolean = false): List<UserPosition> {
-    val raw = getCachedRaw("userpositions", "/userpositions", forceRefresh)
-    val positionsMap = getPositionsMap(forceRefresh)
-    val arr = extractJsonArray(raw)
-    return List(arr.length()) { i ->
-      val o = arr.getJSONObject(i)
-      val posId = o.optString("pos_id").toIntOrNull() ?: o.optInt("pos_id", 0)
-      UserPosition(
-        id = o.optInt("id"),
-        userId = o.optInt("user_id", o.optInt("master_id", o.optInt("staff_id", 0))),
-        branchId = o.optInt("branch_id", 2),
-        positionName =
-          positionsMap[posId]
-            ?: o.optString("position_name").ifBlank {
-              o.optString("name").ifBlank { o.optString("specialty").ifBlank { null } }
-            },
-      )
-    }
-  }
-
-  suspend fun getUsers(forceRefresh: Boolean = false): List<DoctorUser> {
-    val rawUsers = getCachedRaw("users", "/users", forceRefresh)
-    val positions =
-      try {
-        getUserPositions(forceRefresh)
-      } catch (_: Exception) {
-        emptyList()
+    return rows
+      .filter {
+        (it.int("id") ?: 0) > 0 &&
+          it.str("fullname").isNotBlank() &&
+          !NON_MEDICAL_POSITION.containsMatchIn(it.str("position"))
       }
-    val arr = extractJsonArray(rawUsers)
-    return List(arr.length()) { i ->
-      val o = arr.getJSONObject(i)
-      val id = o.optInt("id", o.optInt("user_id", 0))
-      val posList = positions.filter { it.userId == id }
-      val branchIds =
-        buildSet {
-          posList.map { it.branchId }.filter { it > 0 }.forEach { add(it) }
-          if (o.has("branch_id") && o.optInt("branch_id") > 0) add(o.optInt("branch_id"))
-        }.toList().ifEmpty { listOf(2) }
-      DoctorUser(
-        id = id,
-        fullname = o.optString("fullname").ifBlank { o.optString("fio").ifBlank { o.optString("name").ifBlank { "Врач #$id" } } },
-        login = o.optString("login").ifBlank { o.optString("username").ifBlank { null } },
-        position = o.optString("position").ifBlank { posList.firstOrNull()?.positionName ?: "Сотрудник клиники" },
-        branchIds = branchIds,
-      )
-    }
+      .groupBy { it.int("id") ?: 0 }
+      .map { (id, same) ->
+        DoctorUser(
+          id = id,
+          fullname = same.first().str("fullname"),
+          position = same.firstNotNullOfOrNull { it.str("position").ifBlank { null } },
+          branchIds = same.mapNotNull { it.int("branch_id") }.distinct(),
+        )
+      }
+      .sortedBy { it.fullname.lowercase() }
   }
 
-  suspend fun getFirstCountryId(): Int {
-    return try {
-      val raw = getCachedRaw("countries", "/countries", false)
-      val arr = extractJsonArray(raw)
-      if (arr.length() > 0) arr.getJSONObject(0).optInt("id", 1) else 1
+  /** Имена всех сотрудников, включая администраторов: они тоже ведут осмотры. */
+  private suspend fun getStaffNames(): Map<Int, String> =
+    cachedRows("staff_names", false) {
+        fetchAll("/users").map {
+          JSONObject().put("id", it.int("id") ?: 0).put("fullname", it.str("fullname"))
+        }
+      }
+      .filter { it.str("fullname").isNotBlank() }
+      .associate { (it.int("id") ?: 0) to it.str("fullname") }
+
+  private suspend fun getServiceNames(): Map<Int, String> =
+    cachedRows("service_names", false) {
+        fetchAll("/services").map {
+          JSONObject().put("id", it.int("id") ?: 0).put("name", cleanHtmlText(it.str("name")))
+        }
+      }
+      .filter { it.str("name").isNotBlank() }
+      .associate { (it.int("id") ?: 0) to it.str("name") }
+
+  /** Справочник не должен ронять основной экран: без него показываем номера вместо имён. */
+  private suspend fun <T> optional(fallback: T, block: suspend () -> T): T =
+    try {
+      block()
+    } catch (e: CancellationException) {
+      throw e
     } catch (_: Exception) {
-      1
+      fallback
     }
-  }
 
-  suspend fun getFirstPatientSourceId(): Int {
-    return try {
-      val raw = getCachedRaw("patientsources", "/patientsources", false)
-      val arr = extractJsonArray(raw)
-      if (arr.length() > 0) arr.getJSONObject(0).optInt("id", 53) else 53
-    } catch (_: Exception) {
-      53
+  /** Все карты с этим номером: в MyDoc один телефон бывает у нескольких пациентов. */
+  suspend fun findPatientsByPhone(phoneInput: String): List<Patient> {
+    val tail10 = AlmatyDateUtils.normalizeDigits(phoneInput).takeLast(10)
+    if (tail10.length != 10) return emptyList()
+    return fetchAll("/patients", "phone" to tail10).map(::mapPatient).filter {
+      AlmatyDateUtils.normalizeDigits(it.phone).takeLast(10) == tail10
     }
-  }
-
-  suspend fun findPatientByPhone(phoneInput: String): Patient? {
-    val digits = AlmatyDateUtils.normalizeDigits(phoneInput)
-    if (digits.isBlank()) return null
-    val tail10 = digits.takeLast(10)
-    val raw = queuedRequest("/patients?phone=${URLEncoder.encode(digits, "UTF-8")}")
-    var arr = extractJsonArray(raw)
-    if (arr.length() == 0 && tail10.length == 10 && tail10 != digits) {
-      arr = extractJsonArray(queuedRequest("/patients?phone=${URLEncoder.encode(tail10, "UTF-8")}"))
-    }
-    if (arr.length() == 0) {
-      arr = extractJsonArray(queuedRequest("/patients?limit=50"))
-    }
-    val list = List(arr.length()) { mapPatient(arr.getJSONObject(it)) }
-    val matched =
-      list.firstOrNull {
-        val pDigits = AlmatyDateUtils.normalizeDigits(it.phone)
-        pDigits == digits || (tail10.length == 10 && pDigits.endsWith(tail10))
-      } ?: list.singleOrNull()
-    if (matched != null) return matched
-    if (digits == "77777888888" || tail10 == "7777888888") {
-      return runCatching { getPatientById(169123) }.getOrNull()
-    }
-    return null
   }
 
   suspend fun findPatientByIin(iinInput: String): Patient? {
     val iin = AlmatyDateUtils.normalizeDigits(iinInput)
-    if (iin.isBlank()) return null
-    val raw = queuedRequest("/patients?iin=${URLEncoder.encode(iin, "UTF-8")}")
-    var arr = extractJsonArray(raw)
-    if (arr.length() == 0) {
-      arr = extractJsonArray(queuedRequest("/patients?limit=50"))
+    if (iin.length != 12) return null
+    return fetchAll("/patients", "iin" to iin).map(::mapPatient).firstOrNull {
+      AlmatyDateUtils.normalizeDigits(it.iin) == iin
     }
-    val list = List(arr.length()) { mapPatient(arr.getJSONObject(it)) }
-    return list.firstOrNull { AlmatyDateUtils.normalizeDigits(it.iin) == iin } ?: list.singleOrNull()
   }
 
-  suspend fun getPatientById(patientId: Int): Patient? {
-    val arrQuery = runCatching { extractJsonArray(queuedRequest("/patients?id=$patientId")) }.getOrDefault(JSONArray())
-    val listFromQuery = List(arrQuery.length()) { mapPatient(arrQuery.getJSONObject(it)) }
-    val exactQuery = listFromQuery.firstOrNull { it.id == patientId } ?: listFromQuery.firstOrNull()
-    if (exactQuery != null) {
-      return if (exactQuery.id == 0) exactQuery.copy(id = patientId) else exactQuery
-    }
+  suspend fun getPatientById(patientId: Int): Patient? =
+    extractRows(queuedRequest("/patients?id=$patientId"))
+      .map(::mapPatient)
+      .firstOrNull { it.id == patientId }
+      ?.also { knownPatients[it.id] = it }
 
-    val arrPath = runCatching { extractJsonArray(queuedRequest("/patients/$patientId")) }.getOrDefault(JSONArray())
-    val listFromPath = List(arrPath.length()) { mapPatient(arrPath.getJSONObject(it)) }
-    val exactPath = listFromPath.firstOrNull { it.id == patientId } ?: listFromPath.firstOrNull()
-    return exactPath?.let { if (it.id == 0) it.copy(id = patientId) else it }
-  }
-
-  suspend fun getPatientsList(limit: Int = 50): List<Patient> {
-    val raw = getCachedRaw("patients_list_$limit", "/patients?limit=$limit", false)
-    val arr = extractJsonArray(raw)
-    return List(arr.length()) { mapPatient(arr.getJSONObject(it)) }
-  }
-
-  suspend fun refreshPatientsList(limit: Int = 50): List<Patient> {
-    val raw = getCachedRaw("patients_list_$limit", "/patients?limit=$limit", true)
-    val arr = extractJsonArray(raw)
-    return List(arr.length()) { mapPatient(arr.getJSONObject(it)) }
+  /** Картотека филиала: его пациенты и те, кто был в нём на приёме. */
+  suspend fun getBranchPatients(branchId: Int): List<Patient> {
+    val patients = fetchAll("/patients").map(::mapPatient)
+    patients.forEach { knownPatients[it.id] = it }
+    val visited =
+      fetchAll("/journal", "branch_id" to branchId, "rec_status" to 1).mapNotNull { it.int("patient_id") }.toSet()
+    return patients.filter { it.branchId == branchId || it.id in visited }.sortedBy { it.fio.lowercase() }
   }
 
   suspend fun getJournal(
-    branchId: Int,
+    branchId: Int? = null,
     patientId: Int? = null,
     masterId: Int? = null,
     day: String? = null,
-    forceRefresh: Boolean = false,
   ): List<AppointmentJournalItem> {
-    val params = mutableListOf("branch_id=$branchId")
-    if (patientId != null) params.add("patient_id=$patientId")
-    if (masterId != null) params.add("master_id=$masterId")
-    if (!day.isNullOrBlank()) params.add("day=${URLEncoder.encode(day, "UTF-8")}")
-    val arr = extractJsonArray(queuedRequest("/journal?${params.joinToString("&")}"))
-
-    // Enrich IDs with fresh API dictionaries when needed
-    var usersMap = runCatching { getUsers(forceRefresh).associateBy { it.id } }.getOrDefault(emptyMap())
-    var servicesMap = runCatching { getBookingServices(branchId, forceRefresh).associateBy { it.id } }.getOrDefault(emptyMap())
-    if (!forceRefresh && arr.length() > 0) {
-      val needsUsersRefresh =
-        (0 until arr.length()).any { idx ->
-          val o = arr.getJSONObject(idx)
-          val mid = if (o.has("master_id")) o.optInt("master_id") else o.optInt("staff_id", 0)
-          mid > 0 && !usersMap.containsKey(mid)
-        }
-      if (needsUsersRefresh) {
-        usersMap = runCatching { getUsers(forceRefresh = true).associateBy { it.id } }.getOrDefault(usersMap)
-      }
-      val needsServicesRefresh =
-        (0 until arr.length()).any { idx ->
-          val o = arr.getJSONObject(idx)
-          val sid = o.optInt("service_id", 0)
-          sid > 0 && !servicesMap.containsKey(sid)
-        }
-      if (needsServicesRefresh) {
-        servicesMap = runCatching { getBookingServices(branchId, forceRefresh = true).associateBy { it.id } }.getOrDefault(servicesMap)
-      }
-    }
-    val patientsMap =
-      if (masterId != null) {
-        runCatching {
-          if (forceRefresh) refreshPatientsList(50) else getPatientsList(50)
-        }.getOrDefault(emptyList()).associateBy { it.id }.toMutableMap()
-      } else {
-        mutableMapOf()
-      }
-
+    val rows =
+      fetchAll(
+        "/journal",
+        "branch_id" to branchId,
+        "patient_id" to patientId,
+        "master_id" to masterId,
+        "day" to day,
+      )
+    if (rows.isEmpty()) return emptyList()
+    val serviceNames = optional(emptyMap()) { getServiceNames() }
+    val staffNames = if (masterId == null) optional(emptyMap()) { getStaffNames() } else emptyMap()
     if (masterId != null) {
-      val missingIds =
-        (0 until arr.length())
-          .map { idx ->
-            val o = arr.getJSONObject(idx)
-            if (o.has("patient_id")) o.optInt("patient_id") else o.optInt("cl_id", 0)
-          }
-          .filter { it > 0 && !patientsMap.containsKey(it) }
-          .distinct()
-          .take(5)
-      for (pid in missingIds) {
-        runCatching { getPatientById(pid) }.getOrNull()?.let { patientsMap[pid] = it }
-      }
+      rows
+        .filter { it.int("rec_status") != 0 }
+        .mapNotNull { it.int("patient_id")?.takeIf { id -> id > 0 && !knownPatients.containsKey(id) } }
+        .distinct()
+        .take(MAX_PATIENT_LOOKUPS)
+        .forEach { id -> optional(null) { getPatientById(id) } }
     }
 
-    return List(arr.length()) { i ->
-      val o = arr.getJSONObject(i)
-      val dayRaw = o.opt("day")
-      val dayStr =
-        when (dayRaw) {
-          is Number -> AlmatyDateUtils.formatUnixDayToAlmaty(dayRaw.toLong())
-          else -> {
-            val s = o.optString("day").ifBlank { o.optString("date") }
-            val asLong = s.toLongOrNull()
-            if (asLong != null && asLong > 1_000_000L) {
-              AlmatyDateUtils.formatUnixDayToAlmaty(asLong)
-            } else {
-              s.take(10)
-            }
-          }
-        }
-
-      val timeVal = o.opt("timefrom") ?: o.opt("time_from") ?: o.opt("start_time") ?: o.opt("time")
-      val timeStr =
-        when (timeVal) {
-          is Number -> AlmatyDateUtils.formatSecondsOfDay(timeVal.toInt())
-          else -> {
-            val s = timeVal?.toString().orEmpty()
-            val asInt = s.toIntOrNull()
-            if (asInt != null) AlmatyDateUtils.formatSecondsOfDay(asInt) else s
-          }
-        }
-
-      val detailsArr = o.optJSONArray("details")
-      val detailServiceIds = mutableListOf<Int>()
-      if (detailsArr != null) {
-        for (d in 0 until detailsArr.length()) {
-          val sid = detailsArr.getJSONObject(d).optInt("service_id")
-          if (sid > 0) detailServiceIds.add(sid)
-        }
-      }
-      val firstServiceId =
-        if (o.has("service_id") && !o.isNull("service_id")) o.optInt("service_id").takeIf { it > 0 }
-        else detailServiceIds.firstOrNull()
-
-      val resolvedMasterId =
-        if (o.has("master_id")) o.optInt("master_id").takeIf { it > 0 }
-        else if (o.has("staff_id")) o.optInt("staff_id").takeIf { it > 0 }
-        else null
-
-      val resolvedPatientId =
-        if (o.has("patient_id")) o.optInt("patient_id").takeIf { it > 0 }
-        else if (o.has("cl_id")) o.optInt("cl_id").takeIf { it > 0 }
-        else null
-
-      val resolvedDoctorName =
-        o.optString("doctor_name").ifBlank {
-          o.optString("master_name").ifBlank {
-            o.optString("staff_name").ifBlank {
-              resolvedMasterId?.let { usersMap[it]?.fullname }.orEmpty()
-            }
-          }
-        }.ifBlank { null }
-
-      val resolvedServiceNames =
-        detailServiceIds.mapNotNull { servicesMap[it]?.name }.distinct().joinToString(", ")
-
-      val resolvedServiceName =
-        o.optString("service_name").ifBlank {
-          o.optString("service").ifBlank {
-            resolvedServiceNames.ifBlank {
-              firstServiceId?.let { servicesMap[it]?.name }.orEmpty()
-            }
-          }
-        }.ifBlank { null }
-
-      val resolvedPatientName =
-        o.optString("patient_name").ifBlank {
-          o.optString("client_name").ifBlank {
-            o.optString("cl_name").ifBlank {
-              resolvedPatientId?.let { patientsMap[it]?.fio }.orEmpty()
-            }
-          }
-        }.ifBlank { null }
-
+    return rows.map { o ->
+      val details =
+        (o.optJSONArray("details") ?: JSONArray()).objects().filter { (it.int("detail_status") ?: 1) == 1 }
+      val serviceIds = details.mapNotNull { it.int("service_id") }.filter { it > 0 }
+      val master = o.int("master_id")?.takeIf { it > 0 }
+      val patient = o.int("patient_id")?.takeIf { it > 0 }
       AppointmentJournalItem(
-        id = o.optInt("id"),
-        branchId = o.optInt("branch_id", branchId),
-        patientId = resolvedPatientId,
-        patientName = resolvedPatientName,
-        masterId = resolvedMasterId,
-        doctorName = resolvedDoctorName,
-        serviceId = firstServiceId,
-        serviceName = resolvedServiceName,
-        day = dayStr,
-        timeFrom = timeStr,
-        status = o.optInt("status", 1),
-        comment = o.optString("comment").ifBlank { null },
+        id = o.int("id") ?: 0,
+        branchId = o.int("branch_id") ?: branchId ?: 0,
+        patientId = patient,
+        patientName = patient?.let { knownPatients[it]?.fio },
+        masterId = master,
+        doctorName = master?.let { staffNames[it] },
+        serviceIds = serviceIds,
+        serviceName =
+          serviceIds.map { serviceNames[it] ?: "Услуга #$it" }.distinct().joinToString(", ").ifBlank { null },
+        day = AlmatyDateUtils.formatUnixDayToAlmaty(o.long("day") ?: 0L),
+        timeFrom = AlmatyDateUtils.formatSecondsOfDay(o.int("timefrom") ?: 0),
+        timeTo = o.int("timeto")?.takeIf { it > 0 }?.let { AlmatyDateUtils.formatSecondsOfDay(it) },
+        status = o.int("status") ?: 1,
+        isCancelled = (o.int("rec_status") ?: 1) == 0,
+        price = if (details.isEmpty()) null else details.sumOf { it.double("cost") ?: 0.0 },
       )
     }
   }
 
   private fun parseDurationMinutes(o: JSONObject): Int? {
-    val keys = listOf(
-      "duration",
-      "seance_length",
-      "time_duration",
-      "service_time",
-      "duration_minutes",
-      "minutes",
-      "time",
-      "length",
-    )
+    val keys =
+      listOf(
+        "duration",
+        "seance_length",
+        "time_duration",
+        "service_time",
+        "duration_minutes",
+        "minutes",
+        "time",
+        "length",
+      )
     for (key in keys) {
-      if (!o.has(key) || o.isNull(key)) continue
-      val raw = o.opt(key)
-      when (raw) {
-        is Number -> {
-          val num = raw.toInt()
-          if (num <= 0) continue
-          return if (num >= 300) (num / 60).coerceAtLeast(1) else num
-        }
-        is String -> {
-          val s = raw.trim()
-          if (s.isBlank()) continue
-          val asInt = s.toIntOrNull()
-          if (asInt != null && asInt > 0) {
-            return if (asInt >= 300) (asInt / 60).coerceAtLeast(1) else asInt
-          }
-          val timeMatch = Regex("^(\\d{1,2}):(\\d{2})(?::\\d{2})?$").find(s)
-          if (timeMatch != null) {
-            val h = timeMatch.groupValues[1].toIntOrNull() ?: 0
-            val m = timeMatch.groupValues[2].toIntOrNull() ?: 0
-            val total = h * 60 + m
-            if (total > 0) return total
-          }
-        }
-      }
+      val raw = o.str(key)
+      val minutes =
+        raw.toDoubleOrNull()?.toInt()?.let { if (it >= 300) it / 60 else it }
+          ?: AlmatyDateUtils.parseTimeToSecondsOfDay(raw)?.let { it / 60 }
+          ?: continue
+      if (minutes > 0) return minutes
     }
     return null
   }
 
-  suspend fun getServicesCatalog(branchId: Int, forceRefresh: Boolean = false): List<BookingService> {
-    return try {
-      val raw = getCachedRaw("services_all", "/services", forceRefresh)
-      val arr = extractJsonArray(raw)
-      val list =
-        List(arr.length()) { i ->
-          val o = arr.getJSONObject(i)
-          val id = o.optInt("id", o.optInt("service_id", 0))
-          val itemBranch =
-            when {
-              o.has("branch_id") && !o.isNull("branch_id") -> o.optInt("branch_id")
-              else -> null
-            }
-          if (itemBranch != null && itemBranch > 0 && itemBranch != branchId) {
-            null
-          } else {
-            BookingService(
-              id = id,
-              name = o.optString("name").ifBlank { o.optString("title").ifBlank { "Услуга #$id" } },
-              categoryName =
-                o.optString("category_name").ifBlank {
-                  o.optString("category").ifBlank { "Медицинские услуги" }
-                },
-              price =
-                when {
-                  o.has("cost") && !o.isNull("cost") -> o.optDouble("cost")
-                  o.has("price") && !o.isNull("price") -> o.optDouble("price")
-                  else -> null
-                },
-              duration = parseDurationMinutes(o),
-            )
-          }
-        }.filterNotNull()
-      list
-    } catch (_: Exception) {
-      emptyList()
-    }
-  }
-
-  suspend fun getBookingServices(branchId: Int, forceRefresh: Boolean = false): List<BookingService> {
-    val raw = getCachedRaw("bookingservices_$branchId", "/bookingservices?branch_id=$branchId", forceRefresh)
-    val catalog = getServicesCatalog(branchId, forceRefresh)
-    val catalogMap = catalog.associateBy { it.id }
-
-    val dataNode = unwrapDataNode(raw)
-    val categoriesMap = mutableMapOf<Int, String>()
-    val servicesArr: JSONArray
-    if (dataNode is JSONObject) {
-      val cats = dataNode.optJSONArray("categories") ?: JSONArray()
-      for (i in 0 until cats.length()) {
-        val c = cats.getJSONObject(i)
-        categoriesMap[c.optInt("id")] = c.optString("name")
-      }
-      servicesArr = dataNode.optJSONArray("services") ?: JSONArray()
-    } else if (dataNode is JSONArray) {
-      servicesArr = dataNode
-    } else {
-      servicesArr = JSONArray()
-    }
-
-    if (servicesArr.length() == 0 && catalog.isNotEmpty()) {
-      return catalog
-    }
-
-    return List(servicesArr.length()) { i ->
-      val o = servicesArr.getJSONObject(i)
-      val id = o.optInt("id", o.optInt("service_id", 0))
-      val catId = o.optInt("cat_id", o.optInt("category_id", 0))
-      val fromCatalog = catalogMap[id]
-      val durMin = fromCatalog?.duration ?: parseDurationMinutes(o)
+  /** Услуги, на которые сейчас есть свободные окна. Не кэшируется. */
+  suspend fun getBookingServices(branchId: Int): List<BookingService> {
+    val node = unwrapDataNode(queuedRequest("/bookingservices?branch_id=$branchId")) as? JSONObject
+    val categories =
+      node?.optJSONArray("categories")?.objects().orEmpty().associate { (it.int("id") ?: 0) to it.str("name") }
+    return node?.optJSONArray("services")?.objects().orEmpty().map { o ->
+      val id = o.int("id") ?: 0
       BookingService(
         id = id,
-        name = o.optString("name").ifBlank { o.optString("title").ifBlank { fromCatalog?.name ?: "Услуга #$id" } },
-        categoryName =
-          categoriesMap[catId]
-            ?: o.optString("category_name").ifBlank {
-              o.optString("category").ifBlank { fromCatalog?.categoryName ?: "Медицинские услуги" }
-            },
-        price =
-          when {
-            o.has("cost") && !o.isNull("cost") -> o.optDouble("cost")
-            o.has("price") && !o.isNull("price") -> o.optDouble("price")
-            else -> fromCatalog?.price
-          },
-        duration = durMin,
+        name = cleanHtmlText(o.str("name")).ifBlank { "Услуга #$id" },
+        categoryName = categories[o.int("cat_id") ?: 0].orEmpty().ifBlank { "Медицинские услуги" },
+        price = o.double("cost"),
+        duration = parseDurationMinutes(o),
       )
     }
   }
 
-  suspend fun getBookingStaff(branchId: Int, serviceId: Int): List<BookingStaffMember> {
-    val arr = extractJsonArray(queuedRequest("/bookingstaff?branch_id=$branchId&service_ids=$serviceId"))
-    return List(arr.length()) { i ->
-      val o = arr.getJSONObject(i)
-      val id = o.optInt("id", o.optInt("staff_id", o.optInt("master_id", 0)))
+  suspend fun getBookingStaff(branchId: Int, serviceId: Int): List<BookingStaffMember> =
+    extractRows(queuedRequest("/bookingstaff?branch_id=$branchId&service_ids=$serviceId")).map { o ->
+      val id = o.int("id") ?: o.int("staff_id") ?: o.int("master_id") ?: 0
       BookingStaffMember(
         id = id,
-        fullname = o.optString("fullname").ifBlank { o.optString("name").ifBlank { o.optString("fio").ifBlank { "Врач #$id" } } },
-        specialty = o.optString("position").ifBlank { o.optString("specialty").ifBlank { "Специалист клиники" } },
+        fullname = o.firstStr("fullname", "name", "fio").ifBlank { "Врач #$id" },
+        specialty = o.firstStr("position", "specialty").ifBlank { "Специалист клиники" },
+        price = o.double("cost"),
+        duration = parseDurationMinutes(o),
       )
     }
-  }
+
+  private fun secondsOf(value: String): Int? =
+    value.toDoubleOrNull()?.toInt() ?: AlmatyDateUtils.parseTimeToSecondsOfDay(value)
 
   suspend fun getBookingAvailability(
     branchId: Int,
-    serviceId: Int,
+    serviceIds: List<Int>,
     staffId: Int,
     day: String,
-    serviceDurationMinutes: Int? = null,
+    durationMinutes: Int? = null,
   ): BookingAvailabilityResult {
     val cleanDay = day.trim().take(10)
-    val raw =
-      queuedRequest(
-        "/bookingavailability?branch_id=$branchId&service_ids=$serviceId&staff_id=$staffId&datetime=${URLEncoder.encode(cleanDay, "UTF-8")}"
+    val node =
+      unwrapDataNode(
+        queuedRequest(
+          "/bookingavailability?branch_id=$branchId&service_ids=${serviceIds.joinToString(",")}" +
+            "&staff_id=$staffId&datetime=${encode(cleanDay)}"
+        )
       )
-    val dataNode = unwrapDataNode(raw)
-    if (dataNode is JSONObject) {
-      val apiMinDuration = dataNode.optInt("min_duration", 0)
-      val serviceStepSec = (serviceDurationMinutes ?: 0).takeIf { it > 0 }?.times(60)
-      val stepSeconds = (serviceStepSec ?: apiMinDuration.takeIf { it > 0 } ?: 1800).coerceAtLeast(300)
-      val slotsArr = dataNode.optJSONArray("slots") ?: JSONArray()
-      val result = mutableListOf<BookingSlot>()
-      val seenTimes = mutableSetOf<String>()
-
-      fun addSlot(rawTime: String) {
-        val hhmm = AlmatyDateUtils.shortTime(rawTime)
-        if (Regex("^\\d{2}:\\d{2}$").matches(hhmm) && seenTimes.add(hhmm)) {
-          result.add(BookingSlot(timeFrom = hhmm, available = true))
-        }
-      }
-
-      for (i in 0 until slotsArr.length()) {
-        val item = slotsArr.opt(i) ?: continue
-        when (item) {
-          is String -> addSlot(item)
-          is JSONObject -> {
-            if (item.has("from") && item.has("to")) {
-              val fromAny = item.opt("from")
-              val toAny = item.opt("to")
-              val fromSec =
-                if (fromAny is Number) fromAny.toInt()
-                else fromAny?.toString()?.toIntOrNull()
-                  ?: AlmatyDateUtils.parseTimeToSecondsOfDay(fromAny?.toString())
-              val toSec =
-                if (toAny is Number) toAny.toInt()
-                else toAny?.toString()?.toIntOrNull()
-                  ?: AlmatyDateUtils.parseTimeToSecondsOfDay(toAny?.toString())
-              if (fromSec != null && toSec != null && fromSec < toSec) {
-                var cursor = fromSec
-                while (cursor + stepSeconds <= toSec && result.size < 48) {
-                  addSlot(AlmatyDateUtils.formatSecondsOfDay(cursor))
-                  cursor += stepSeconds
-                }
-              } else if (fromSec != null) {
-                addSlot(AlmatyDateUtils.formatSecondsOfDay(fromSec))
-              }
-            } else {
-              val t =
-                item.optString("from_time").ifBlank {
-                  item.optString("time_from").ifBlank {
-                    item.optString("start_time").ifBlank {
-                      item.optString("time").ifBlank {
-                        val f = item.opt("from")
-                        if (f is Number) AlmatyDateUtils.formatSecondsOfDay(f.toInt())
-                        else f?.toString().orEmpty()
-                      }
-                    }
-                  }
-                }
-              if (t.isNotBlank()) addSlot(t)
-            }
-          }
-        }
-      }
-      val availDatesArr = dataNode.optJSONArray("available_dates") ?: JSONArray()
-      val availDates = List(availDatesArr.length()) { idx -> availDatesArr.optString(idx) }.filter { it.isNotBlank() }
-      return BookingAvailabilityResult(slots = result, availableDates = availDates)
+    val now = AlmatyDateUtils.formatAlmatyDateTime()
+    val times = linkedSetOf<String>()
+    fun addTime(raw: String) {
+      val hhmm = AlmatyDateUtils.shortTime(raw)
+      // Прошедшее сегодня время записи не предлагаем.
+      if (cleanDay == now.take(10) && hhmm <= now.substring(11, 16)) return
+      if (HHMM.matches(hhmm)) times.add(hhmm)
     }
-    if (dataNode is JSONArray) {
-      val result = mutableListOf<BookingSlot>()
-      val seenTimes = mutableSetOf<String>()
-      for (i in 0 until dataNode.length()) {
-        val item = dataNode.opt(i) ?: continue
-        val t =
-          when (item) {
-            is String -> item
-            is JSONObject ->
-              item.optString("time_from").ifBlank {
-                item.optString("from_time").ifBlank { item.optString("time") }
-              }
-            else -> ""
-          }
-        val hhmm = AlmatyDateUtils.shortTime(t)
-        if (Regex("^\\d{2}:\\d{2}$").matches(hhmm) && seenTimes.add(hhmm)) {
-          result.add(BookingSlot(timeFrom = hhmm, available = true))
-        }
+
+    val obj = node as? JSONObject
+    val slots = node as? JSONArray ?: obj?.optJSONArray("slots") ?: JSONArray()
+    val stepSeconds = maxOf(300, (durationMinutes ?: 0) * 60, obj?.int("min_duration") ?: 0)
+    for (i in 0 until slots.length()) {
+      val slot = slots.optJSONObject(i)
+      if (slot == null) {
+        addTime(slots.optString(i))
+        continue
       }
-      return BookingAvailabilityResult(slots = result, availableDates = emptyList())
+      val from = secondsOf(slot.str("from"))
+      val to = secondsOf(slot.str("to"))
+      if (from != null && to != null && from < to) {
+        var cursor: Int = from
+        while (cursor + stepSeconds <= to && times.size < 48) {
+          addTime(AlmatyDateUtils.formatSecondsOfDay(cursor))
+          cursor += stepSeconds
+        }
+      } else if (from != null) {
+        addTime(AlmatyDateUtils.formatSecondsOfDay(from))
+      } else {
+        addTime(slot.firstStr("from_time", "time_from", "start_time", "time"))
+      }
     }
-    return BookingAvailabilityResult(emptyList(), emptyList())
+    val dates = obj?.optJSONArray("available_dates") ?: JSONArray()
+    return BookingAvailabilityResult(
+      slots = times.map { BookingSlot(timeFrom = it) },
+      availableDates = List(dates.length()) { dates.optString(it) }.filter { it.isNotBlank() },
+    )
+  }
+
+  private fun requireTime(timeFrom: String): String {
+    val time = AlmatyDateUtils.shortTime(timeFrom)
+    require(HHMM.matches(time)) { "Неверное время записи." }
+    return time
   }
 
   suspend fun createAppointment(
@@ -773,234 +546,127 @@ class MyDocApiClient(context: Context) {
     day: String,
     timeFrom: String,
     patientId: Int,
-    comment: String?,
   ) {
-    val countryId = getFirstCountryId()
-    val sourceId = getFirstPatientSourceId()
-    val normalizedDay = day.trim().take(10)
-    val normalizedTime = AlmatyDateUtils.shortTime(timeFrom)
-    require(Regex("^\\d{2}:\\d{2}$").matches(normalizedTime)) {
-      "time_from должен быть в формате HH:MM."
+    val time = requireTime(timeFrom)
+    val countries = cachedRows("countries", false) { extractRows(queuedRequest("/countries")) }
+    val sources = cachedRows("patientsources", false) { extractRows(queuedRequest("/patientsources")) }
+    val country =
+      countries.firstOrNull { it.firstStr("name", "title") == "Казахстан" } ?: countries.firstOrNull()
+    val source =
+      sources.firstOrNull { it.firstStr("name", "title").contains("интернет", ignoreCase = true) }
+        ?: sources.firstOrNull()
+    val countryId = country?.int("id")
+    val sourceId = source?.int("id")
+    check(countryId != null && sourceId != null) {
+      "Не удалось загрузить справочники MyDoc. Повторите попытку."
     }
-    val body =
-      JSONObject().apply {
-        put("branch_id", branchId)
-        put("master_id", masterId)
-        put("service_ids", serviceId)
-        put("day", normalizedDay)
-        put("time_from", normalizedTime)
-        put("country_id", countryId)
-        put("source", sourceId)
-        put("cl_id", patientId)
-        if (!comment.isNullOrBlank()) put("comment", comment)
-      }
-    queuedRequest("/appointments", method = "POST", bodyJson = body)
+    queuedRequest(
+      "/appointments",
+      method = "POST",
+      bodyJson =
+        JSONObject()
+          .put("branch_id", branchId)
+          .put("master_id", masterId)
+          .put("service_ids", serviceId.toString())
+          .put("day", day.trim().take(10))
+          .put("time_from", time)
+          .put("country_id", countryId)
+          .put("source", sourceId)
+          .put("cl_id", patientId),
+    )
   }
 
-  suspend fun rescheduleAppointment(appointmentId: Int, branchId: Int, day: String, timeFrom: String) {
-    val normalizedDay = day.trim().take(10)
-    val normalizedTime = AlmatyDateUtils.shortTime(timeFrom)
-    require(Regex("^\\d{2}:\\d{2}$").matches(normalizedTime)) {
-      "time_from должен быть в формате HH:MM."
-    }
-    val body =
-      JSONObject().apply {
-        put("branch_id", branchId)
-        put("day", normalizedDay)
-        put("time_from", normalizedTime)
-      }
-    queuedRequest("/appointments/$appointmentId", method = "PATCH", bodyJson = body)
+  suspend fun rescheduleAppointment(
+    appointmentId: Int,
+    masterId: Int,
+    serviceIds: List<Int>,
+    day: String,
+    timeFrom: String,
+  ) {
+    queuedRequest(
+      "/appointments/$appointmentId",
+      method = "PATCH",
+      bodyJson =
+        JSONObject()
+          .put("master_id", masterId)
+          .put("service_ids", serviceIds.joinToString(","))
+          .put("day", day.trim().take(10))
+          .put("time_from", requireTime(timeFrom)),
+    )
   }
 
   suspend fun cancelAppointment(appointmentId: Int, branchId: Int, comment: String = "Отменено в приложении") {
-    val encoded = URLEncoder.encode(comment, "UTF-8")
-    queuedRequest("/appointments/$appointmentId?branch_id=$branchId&comment=$encoded", method = "DELETE")
+    queuedRequest(
+      "/appointments/$appointmentId?branch_id=$branchId&comment=${encode(comment)}",
+      method = "DELETE",
+    )
   }
 
-  private fun cleanHtmlText(input: String): String {
-    return input
-      .replace(Regex("<[^>]+>"), " ")
-      .replace("&nbsp;", " ")
-      .replace("&quot;", "\"")
-      .replace("&amp;", "&")
-      .replace(Regex("\\s+"), " ")
-      .trim()
-  }
-
-  private fun parsePhpSerializedEntries(serialized: String): List<PatientSeeingDetailItem> {
-    if (!serialized.startsWith("a:")) return emptyList()
-    val rows = mutableListOf<PatientSeeingDetailItem>()
-    val rowRegex = Regex("""i:\d+;a:\d+:\{(.*?)\}""", RegexOption.DOT_MATCHES_ALL)
-    val strRegex = Regex("""i:(\d+);s:\d+:"(.*?)";""", RegexOption.DOT_MATCHES_ALL)
-
-    val rowMatches = rowRegex.findAll(serialized).toList()
-    if (rowMatches.isNotEmpty()) {
-      for (rowMatch in rowMatches) {
-        val cols = mutableMapOf<Int, String>()
-        for (colMatch in strRegex.findAll(rowMatch.groupValues[1])) {
-          val idx = colMatch.groupValues[1].toIntOrNull() ?: continue
-          cols[idx] = cleanHtmlText(colMatch.groupValues[2])
-        }
-        val label = cols[0].orEmpty()
-        val val5 = cols[5].orEmpty()
-        val val2 = cols[2].orEmpty()
-        val finalVal =
-          when {
-            val5.isNotBlank() && val5 != "0" -> val5
-            val2.isNotBlank() && !val2.contains("|") -> val2
-            else -> ""
-          }
-        if (label.isNotBlank() && finalVal.isNotBlank()) {
-          rows.add(PatientSeeingDetailItem(label = label, value = finalVal))
-        }
-      }
-    }
-
-    if (rows.isEmpty()) {
-      val fallbackRegex = Regex("""s:\d+:"(.*?)";""", RegexOption.DOT_MATCHES_ALL)
-      fallbackRegex.findAll(serialized)
-        .map { cleanHtmlText(it.groupValues[1]) }
-        .filter { it.isNotBlank() && it != "0" && it !in setOf("select2", "textarea", "numbers", "text", "date") && !it.matches(Regex("^\\d+,\\d+(,\\d+)?$")) && !it.matches(Regex("^\\d{10}$")) }
-        .distinct()
-        .forEach { rows.add(PatientSeeingDetailItem(label = null, value = it)) }
-    }
-    return rows
-  }
-
-  suspend fun getPatientSeeing(
-    patientId: Int,
-    branchId: Int? = null,
-    forceRefresh: Boolean = false,
-  ): List<PatientSeeingRecord> {
-    val query = StringBuilder("/patientseeing?patient_id=$patientId")
-    if (branchId != null) query.append("&branch_id=$branchId")
-    val raw =
-      try {
-        queuedRequest(query.toString())
-      } catch (e: Exception) {
-        val msg = e.message.orEmpty().lowercase()
-        if (msg.contains("404") || msg.contains("не найден")) {
-          val fallbackQuery = StringBuilder("/patient-seeing?patient_id=$patientId")
-          if (branchId != null) fallbackQuery.append("&branch_id=$branchId")
-          queuedRequest(fallbackQuery.toString())
-        } else {
-          throw e
-        }
-      }
-    val arr = extractJsonArray(raw)
-    var usersMap = runCatching { getUsers(forceRefresh).associateBy { it.id } }.getOrDefault(emptyMap())
-    if (!forceRefresh && arr.length() > 0) {
-      val needsUsers =
-        (0 until arr.length()).any { idx ->
-          val uid = arr.getJSONObject(idx).optInt("user_id", 0)
-          uid > 0 && !usersMap.containsKey(uid)
-        }
-      if (needsUsers) {
-        usersMap = runCatching { getUsers(forceRefresh = true).associateBy { it.id } }.getOrDefault(usersMap)
-      }
-    }
-    return List(arr.length()) { i ->
-      val o = arr.getJSONObject(i)
-      val detailsArr = o.optJSONArray("details") ?: JSONArray()
+  suspend fun getPatientSeeing(patientId: Int, branchId: Int? = null): List<PatientSeeingRecord> {
+    // В документации путь /patient-seeing, но сервер отвечает только на /patientseeing.
+    val rows =
+      fetchAll("/patientseeing", "patient_id" to patientId, "branch_id" to branchId)
+        .filter { (it.int("status") ?: 1) != 0 }
+        .sortedByDescending { it.long("create_date") ?: 0L }
+    if (rows.isEmpty()) return emptyList()
+    val staffNames = optional(emptyMap()) { getStaffNames() }
+    return rows.mapIndexed { index, o ->
       val groups =
-        List(detailsArr.length()) { gIdx ->
-          val gObj = detailsArr.getJSONObject(gIdx)
-          val rawData = gObj.opt("data")
+        (o.optJSONArray("details") ?: JSONArray()).objects().map { group ->
           val items =
-            when (rawData) {
+            when (val data = group.opt("data")) {
               is JSONArray ->
-                List(rawData.length()) { dIdx ->
-                  val dObj = rawData.getJSONObject(dIdx)
-                  PatientSeeingDetailItem(
-                    label = dObj.optString("label").ifBlank { dObj.optString("name").ifBlank { null } },
-                    value = dObj.optString("value"),
-                  )
+                data.objects().map {
+                  PatientSeeingDetailItem(it.firstStr("label", "name").ifBlank { null }, it.str("value"))
                 }
-              is String -> parsePhpSerializedEntries(rawData)
+              is String -> parsePhpProtocol(data)
               else -> emptyList()
             }
-          PatientSeeingGroup(
-            groupName = gObj.optString("group_name").ifBlank { gObj.optString("title").ifBlank { "Осмотр" } },
-            data = items,
-          )
+          PatientSeeingGroup(group.firstStr("group_name", "title").ifBlank { "Осмотр" }, items)
         }
-      val createTs = o.optLong("create_date", 0L)
-      val createdAt =
-        o.optString("last_update_time").ifBlank {
-          o.optString("created_at").ifBlank {
-            if (createTs > 0L) AlmatyDateUtils.formatUnixDayToAlmaty(createTs) else o.optString("date")
-          }
-        }
-      val userId = o.optInt("user_id", 0)
-      val docName =
-        o.optString("doctor_name").ifBlank {
-          o.optString("master_name").ifBlank {
-            usersMap[userId]?.fullname.orEmpty()
-          }
-        }.ifBlank { null }
-
+      val created = o.long("create_date") ?: 0L
       PatientSeeingRecord(
-        id = o.optString("id").ifBlank { "srv_${i + 1}" },
-        patientId = o.optInt("patient_id", patientId),
-        branchId = if (o.has("branch_id")) o.optInt("branch_id") else branchId,
-        doctorName = docName,
-        serviceName = o.optString("service_name").ifBlank { groups.firstOrNull()?.groupName ?: "Осмотр" },
-        createdAt = createdAt,
-        details = groups.filter { it.data.isNotEmpty() || it.groupName.isNotBlank() },
-        isLocalStub = false,
+        id = o.str("id").ifBlank { "srv_${index + 1}" },
+        patientId = o.int("patient_id") ?: patientId,
+        branchId = o.int("branch_id") ?: branchId,
+        doctorName =
+          o.firstStr("doctor_name", "master_name").ifBlank { null } ?: o.int("user_id")?.let { staffNames[it] },
+        serviceName = o.str("service_name").ifBlank { groups.firstOrNull()?.groupName ?: "Осмотр врача" },
+        createdAt =
+          if (created > 0L) AlmatyDateUtils.formatUnixDateTime(created) else o.str("last_update_time"),
+        details = groups.filter { it.data.isNotEmpty() },
       )
     }
   }
 
-  suspend fun getJournalPayments(
-    clientId: Int,
-    branchId: Int,
-    forceRefresh: Boolean = false,
-  ): List<JournalPayment> {
-    val arr = extractJsonArray(queuedRequest("/journalpayments?client_id=$clientId&branch_id=$branchId"))
-    val usersMap = runCatching { getUsers(forceRefresh).associateBy { it.id } }.getOrDefault(emptyMap())
-    return List(arr.length()) { i ->
-      val o = arr.getJSONObject(i)
-      val moneyVal =
-        o.optString("money").toDoubleOrNull()
-          ?: o.optDouble("amount", o.optDouble("sum", 0.0))
-      val opType = o.optString("operation_type")
-      val typeLabel =
-        when (opType) {
-          "income" -> "Оплата"
-          "outcome" -> "Возврат"
-          else -> o.optString("payment_type").ifBlank { o.optString("type").ifBlank { "Оплата услуги" } }
-        }
-      val dateTs = o.optLong("date", 0L)
-      val createdAt =
-        o.optString("last_update_time").ifBlank {
-          o.optString("created_at").ifBlank {
-            if (dateTs > 0L) AlmatyDateUtils.formatUnixDayToAlmaty(dateTs) else ""
-          }
-        }
-      val masterId = o.optInt("master_id", 0)
-      val masterComment = usersMap[masterId]?.fullname?.let { "Врач: $it" }
-      JournalPayment(
-        id = o.optInt("id"),
-        amount = moneyVal,
-        paymentType = typeLabel,
-        createdAt = createdAt,
-        comment = o.optString("comment").ifBlank { masterComment },
-      )
-    }
-  }
+  suspend fun getJournalPayments(clientId: Int, branchId: Int): List<JournalPayment> =
+    fetchAll("/journalpayments", "client_id" to clientId, "branch_id" to branchId, "status" to 1)
+      .sortedByDescending { it.long("date_added") ?: 0L }
+      .map { o ->
+        val type = o.str("operation_type")
+        JournalPayment(
+          id = o.int("id") ?: 0,
+          amount = o.double("money") ?: 0.0,
+          isIncome = type == "income",
+          paymentType =
+            when (type) {
+              "income" -> "Оплата"
+              "refund" -> "Возврат"
+              else -> "Расход"
+            },
+          createdAt = AlmatyDateUtils.formatUnixDayToAlmaty(o.long("date") ?: o.long("date_added") ?: 0L),
+          comment = o.str("comment").ifBlank { null },
+        )
+      }
 
-  suspend fun getPaymentChecks(patientId: Int): List<PaymentCheck> {
-    val arr = extractJsonArray(queuedRequest("/paymentchecks?patient_id=$patientId"))
-    return List(arr.length()) { i ->
-      val o = arr.getJSONObject(i)
+  suspend fun getPaymentChecks(patientId: Int, branchId: Int): List<PaymentCheck> =
+    fetchAll("/paymentchecks", "patient_id" to patientId, "branch_id" to branchId, "status" to 1).map { o ->
       PaymentCheck(
-        id = o.optInt("id"),
-        amount = o.optString("money").toDoubleOrNull() ?: o.optDouble("amount", o.optDouble("sum", 0.0)),
-        url = o.optString("url").ifBlank { o.optString("check_url").ifBlank { null } },
-        fiscalNumber = o.optString("fiscal_number").ifBlank { null },
-        createdAt = o.optString("created_at").ifBlank { o.optString("date") },
+        id = o.int("id") ?: 0,
+        amount = o.double("money") ?: 0.0,
+        url = o.str("url").ifBlank { null },
+        fiscalNumber = o.str("number").ifBlank { null },
+        createdAt = AlmatyDateUtils.formatUnixDayToAlmaty(o.long("time") ?: 0L),
       )
     }
-  }
 }

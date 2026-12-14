@@ -31,7 +31,6 @@ class LocalMyDocStore(context: Context) {
         obj.put("role", "doctor")
         obj.put("id", session.doctor.id)
         obj.put("fullname", session.doctor.fullname)
-        obj.put("login", session.doctor.login ?: "")
         obj.put("position", session.doctor.position ?: "")
         obj.put("branchIds", JSONArray(session.doctor.branchIds))
       }
@@ -43,7 +42,7 @@ class LocalMyDocStore(context: Context) {
     val raw = prefs.getString("session", null) ?: return null
     return try {
       val obj = JSONObject(raw)
-      val branchId = obj.optInt("selectedBranchId", 2)
+      val branchId = obj.getInt("selectedBranchId")
       if (obj.optString("role") == "doctor") {
         val arr = obj.optJSONArray("branchIds")
         val branches = mutableListOf<Int>()
@@ -55,9 +54,8 @@ class LocalMyDocStore(context: Context) {
             DoctorUser(
               id = obj.optInt("id"),
               fullname = obj.optString("fullname"),
-              login = obj.optString("login").ifBlank { null },
               position = obj.optString("position").ifBlank { null },
-              branchIds = branches.ifEmpty { listOf(2) },
+              branchIds = branches,
             ),
           selectedBranchId = branchId,
         )

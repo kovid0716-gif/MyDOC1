@@ -47,6 +47,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.AlmatyDateUtils
 import com.example.model.DoctorUser
+import com.example.model.Patient
 import com.example.ui.MyDocUiState
 import com.example.ui.theme.BorderSlate
 import com.example.ui.theme.CoolAlabaster
@@ -70,10 +72,8 @@ import com.example.ui.theme.PureWhite
 import com.example.ui.theme.SoftTeal
 import com.example.ui.theme.StatusCancelledBg
 import com.example.ui.theme.StatusCancelledText
-import com.example.ui.theme.StatusConfirmedBg
-import com.example.ui.theme.StatusConfirmedText
 
-private enum class PatientAuthMode { PHONE_PASSWORD, IIN_PASSWORD, WHATSAPP_OTP }
+private enum class PatientAuthMode { PHONE_PASSWORD, IIN_PASSWORD }
 
 @Composable
 fun LoginScreen(
@@ -81,17 +81,14 @@ fun LoginScreen(
   onClearError: () -> Unit,
   onLoadDoctors: (forceRefresh: Boolean) -> Unit,
   onPatientLogin: (modePhone: Boolean, phone: String, iin: String, password: String) -> Unit,
-  onSendWhatsAppCode: (phone: String) -> Unit,
-  onVerifyWhatsAppCode: (code: String) -> Unit,
-  onResetWhatsAppOtp: () -> Unit,
+  onChoosePatient: (Patient) -> Unit,
   onDoctorLogin: (DoctorUser) -> Unit,
 ) {
   var isPatientRole by remember { mutableStateOf(true) }
   var authMode by remember { mutableStateOf(PatientAuthMode.PHONE_PASSWORD) }
-  var phone by remember { mutableStateOf("+7 777 788 8888") }
+  var phone by rememberSaveable { mutableStateOf("") }
   var iin by remember { mutableStateOf("") }
-  var password by remember { mutableStateOf("n65E7759") }
-  var whatsAppCode by remember { mutableStateOf("") }
+  var password by remember { mutableStateOf("") }
   var doctorQuery by remember { mutableStateOf("") }
 
   LaunchedEffect(isPatientRole) {
@@ -240,157 +237,9 @@ fun LoginScreen(
                   )
                 }
               }
-              Surface(
-                modifier = Modifier
-                  .weight(1f)
-                  .clip(RoundedCornerShape(8.dp))
-                  .clickable {
-                    authMode = PatientAuthMode.WHATSAPP_OTP
-                    onClearError()
-                  }
-                  .testTag("login_by_whatsapp_tab"),
-                color = if (authMode == PatientAuthMode.WHATSAPP_OTP) PureWhite else CoolAlabaster,
-                shape = RoundedCornerShape(8.dp),
-              ) {
-                Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-                  Text(
-                    "WhatsApp",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (authMode == PatientAuthMode.WHATSAPP_OTP) DarkTeal else MutedSlate,
-                  )
-                }
-              }
             }
           }
 
-          if (authMode == PatientAuthMode.WHATSAPP_OTP) {
-            if (uiState.whatsAppCodeSentTo == null) {
-              OutlinedTextField(
-                value = phone,
-                onValueChange = { phone = it },
-                label = { Text("Номер WhatsApp") },
-                leadingIcon = { Icon(Icons.Filled.Phone, contentDescription = null) },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().testTag("whatsapp_phone_input"),
-              )
-
-              if (!uiState.authError.isNullOrBlank()) {
-                Surface(color = StatusCancelledBg, shape = RoundedCornerShape(10.dp)) {
-                  Text(
-                    uiState.authError,
-                    color = StatusCancelledText,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                  )
-                }
-              }
-
-              Button(
-                onClick = {
-                  whatsAppCode = ""
-                  onSendWhatsAppCode(phone)
-                },
-                enabled = !uiState.authLoading,
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = MedicalTeal, contentColor = PureWhite),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("send_whatsapp_code_button"),
-              ) {
-                if (uiState.authLoading) {
-                  CircularProgressIndicator(modifier = Modifier.size(20.dp), color = PureWhite, strokeWidth = 2.dp)
-                } else {
-                  Icon(Icons.Filled.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
-                  Spacer(modifier = Modifier.width(8.dp))
-                  Text("Отправить код в WhatsApp", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                }
-              }
-            } else {
-              if (!uiState.whatsAppSuccessNotice.isNullOrBlank()) {
-                Surface(color = StatusConfirmedBg, shape = RoundedCornerShape(10.dp)) {
-                  Text(
-                    uiState.whatsAppSuccessNotice,
-                    color = StatusConfirmedText,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                  )
-                }
-              }
-
-              OutlinedTextField(
-                value = whatsAppCode,
-                onValueChange = { whatsAppCode = AlmatyDateUtils.normalizeDigits(it).take(6) },
-                label = { Text("6-значный код из WhatsApp") },
-                leadingIcon = { Icon(Icons.Filled.Key, contentDescription = null) },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().testTag("whatsapp_otp_input"),
-              )
-
-              if (!uiState.authError.isNullOrBlank()) {
-                Surface(color = StatusCancelledBg, shape = RoundedCornerShape(10.dp)) {
-                  Text(
-                    uiState.authError,
-                    color = StatusCancelledText,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                  )
-                }
-              }
-
-              Button(
-                onClick = { onVerifyWhatsAppCode(whatsAppCode) },
-                enabled = !uiState.authLoading && whatsAppCode.length == 6,
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = MedicalTeal, contentColor = PureWhite),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("verify_whatsapp_code_button"),
-              ) {
-                if (uiState.authLoading) {
-                  CircularProgressIndicator(modifier = Modifier.size(20.dp), color = PureWhite, strokeWidth = 2.dp)
-                } else {
-                  Text("Подтвердить и войти", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                }
-              }
-
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-              ) {
-                TextButton(
-                  onClick = {
-                    whatsAppCode = ""
-                    onResetWhatsAppOtp()
-                  },
-                ) {
-                  Text("Изменить номер", color = MutedSlate, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
-                }
-                TextButton(
-                  onClick = {
-                    whatsAppCode = ""
-                    onSendWhatsAppCode(phone)
-                  },
-                  enabled = !uiState.authLoading && uiState.whatsAppResendSeconds == 0,
-                ) {
-                  Text(
-                    if (uiState.whatsAppResendSeconds > 0) {
-                      "Повторить через ${uiState.whatsAppResendSeconds} с"
-                    } else {
-                      "Отправить повторно"
-                    },
-                    color = if (uiState.whatsAppResendSeconds == 0) DarkTeal else MutedSlate,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp,
-                  )
-                }
-              }
-            }
-          } else {
             if (authMode == PatientAuthMode.PHONE_PASSWORD) {
               OutlinedTextField(
                 value = phone,
@@ -465,20 +314,33 @@ fun LoginScreen(
             ) {
               Icon(Icons.Filled.Refresh, contentDescription = null, tint = DarkTeal, modifier = Modifier.size(16.dp))
               Spacer(modifier = Modifier.width(6.dp))
-              Text("Сбросить / Заполнить тестовый вход MD", color = DarkTeal, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+              Text("Заполнить тестовый вход", color = DarkTeal, fontWeight = FontWeight.Bold, fontSize = 13.sp)
             }
 
-            Surface(
-              color = CoolAlabaster,
-              shape = RoundedCornerShape(12.dp),
-              border = BorderStroke(1.dp, BorderSlate),
-            ) {
-              Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
-                Text("Тестовый аккаунт модератора", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
-                Text("Телефон: +7 777 788 8888 • Пароль: n65E7759", fontSize = 12.sp, color = MutedSlate)
+            if (uiState.patientChoices.isNotEmpty()) {
+              Text(
+                "На этот номер оформлено несколько карт. Выберите свою:",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = DeepNavy,
+              )
+              uiState.patientChoices.forEach { patient ->
+                OutlinedButton(
+                  onClick = { onChoosePatient(patient) },
+                  enabled = !uiState.authLoading,
+                  shape = RoundedCornerShape(12.dp),
+                  border = BorderStroke(1.dp, BorderSlate),
+                  modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("patient_choice_${patient.id}"),
+                ) {
+                  Text(
+                    patient.fio + patient.birthDate?.let { " • ${AlmatyDateUtils.formatDateRu(it)}" }.orEmpty(),
+                    color = DarkTeal,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                  )
+                }
               }
             }
-          }
         }
       }
     } else {
@@ -506,7 +368,7 @@ fun LoginScreen(
           OutlinedTextField(
             value = doctorQuery,
             onValueChange = { doctorQuery = it },
-            placeholder = { Text("Поиск по ФИО, логину или ID...") },
+            placeholder = { Text("Поиск по ФИО, должности или ID...") },
             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
             singleLine = true,
             shape = RoundedCornerShape(12.dp),
@@ -565,7 +427,10 @@ fun LoginScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                       Icon(Icons.Filled.Apartment, contentDescription = null, tint = MutedSlate, modifier = Modifier.size(12.dp))
                       Spacer(modifier = Modifier.width(4.dp))
-                      Text("Филиалы: ${doc.branchIds.joinToString(", ")}", fontSize = 11.sp, color = MutedSlate)
+                      Text(
+                        doc.branchIds.joinToString(", ") { id ->
+                          uiState.branches.firstOrNull { it.id == id }?.name ?: "Филиал #$id"
+                        }, fontSize = 11.sp, color = MutedSlate)
                     }
                   }
                 }

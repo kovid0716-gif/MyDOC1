@@ -81,9 +81,7 @@ class MainActivity : ComponentActivity() {
                 onClearError = viewModel::clearAuthError,
                 onLoadDoctors = { force -> viewModel.loadDoctorsForLogin(force) },
                 onPatientLogin = viewModel::loginPatient,
-                onSendWhatsAppCode = viewModel::sendWhatsAppCode,
-                onVerifyWhatsAppCode = viewModel::verifyWhatsAppCode,
-                onResetWhatsAppOtp = viewModel::resetWhatsAppOtp,
+                onChoosePatient = viewModel::choosePatient,
                 onDoctorLogin = viewModel::loginDoctor,
               )
             }

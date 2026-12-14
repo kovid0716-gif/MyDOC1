@@ -250,7 +250,7 @@ fun ClinicHeader(
       Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
         Text("Выберите филиал", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = DeepNavy)
         Text(
-          "Данные клиник полностью изолированы по выбранному филиалу.",
+          "Записи и осмотры показываются по выбранному филиалу.",
           fontSize = 13.sp,
           color = MutedSlate,
           modifier = Modifier.padding(top = 4.dp, bottom = 14.dp),
@@ -345,11 +345,54 @@ fun EmptyStateCard(
   }
 }
 
+/** Одна запись журнала MyDoc: услуга, врач, время, статус и стоимость. */
+@Composable
+fun VisitCard(visit: AppointmentJournalItem, actions: @Composable () -> Unit = {}) {
+  Card(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(16.dp),
+    colors = CardDefaults.cardColors(containerColor = PureWhite),
+    border = BorderStroke(1.dp, BorderSlate),
+  ) {
+    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        if (visit.isCancelled) {
+          StatusPill(labelOverride = "Отменена", toneOverride = StatusTone.CANCELLED)
+        } else {
+          StatusPill(statusCode = visit.status)
+        }
+        Text("№${visit.id}", fontSize = 12.sp, color = MutedSlate)
+      }
+      Text(
+        visit.serviceName ?: "Услуга не указана",
+        fontSize = 16.sp,
+        fontWeight = FontWeight.ExtraBold,
+        color = DeepNavy,
+      )
+      Text(
+        "${AlmatyDateUtils.formatDateRu(visit.day)}, ${visit.timeFrom}" + visit.timeTo?.let { "–$it" }.orEmpty(),
+        fontSize = 14.sp,
+        fontWeight = FontWeight.Bold,
+        color = DarkTeal,
+      )
+      Text(visit.doctorName ?: "Врач №${visit.masterId ?: "—"}", fontSize = 14.sp, color = MutedSlate)
+      if (visit.price != null) {
+        Text(AlmatyDateUtils.formatKzt(visit.price), fontSize = 14.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
+      }
+      actions()
+    }
+  }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RescheduleDialog(
   appointment: AppointmentJournalItem,
-  onLoadSlots: suspend (day: String) -> List<BookingSlot>,
+  onLoadSlots: suspend (day: String) -> Result<List<BookingSlot>>,
   onDismiss: () -> Unit,
   onConfirm: (day: String, timeFrom: String, onError: (String) -> Unit) -> Unit,
 ) {
@@ -365,7 +408,7 @@ fun RescheduleDialog(
     loadingSlots = true
     selectedTime = null
     errorMsg = null
-    runCatching { onLoadSlots(selectedDay) }
+    onLoadSlots(selectedDay)
       .onSuccess { slots = it }
       .onFailure {
         slots = emptyList()
@@ -386,7 +429,7 @@ fun RescheduleDialog(
           fontSize = 13.sp,
           color = MutedSlate,
         )
-        Text("Выберите дату (Asia/Almaty):", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
+        Text("Выберите дату:", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           items(days) { d ->
             val active = d.date == selectedDay
@@ -408,7 +451,7 @@ fun RescheduleDialog(
           }
         } else if (slots.isEmpty()) {
           Text(
-            "На выбранную дату свободных слотов в API нет.",
+            "На выбранную дату свободного времени нет.",
             fontSize = 13.sp,
             color = MutedSlate,
           )

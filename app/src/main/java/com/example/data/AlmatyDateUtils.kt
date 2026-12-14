@@ -36,6 +36,30 @@ object AlmatyDateUtils {
     return formatAlmatyDate(Date(unixSeconds * 1000L))
   }
 
+  fun formatUnixDateTime(unixSeconds: Long): String =
+    formatAlmatyDateTime(Date(unixSeconds * 1000L)).take(16)
+
+  /** «2026-12-15» → «15 дек 2026», «2026-12-11 09:51» → «11 дек 2026, 09:51». */
+  fun formatDateRu(value: String?): String {
+    val source = value.orEmpty()
+    val iso = source.replace(Regex("^(\\d{2})\\.(\\d{2})\\.(\\d{4})"), "\$3-\$2-\$1")
+    val match =
+      Regex("^(\\d{4})-(\\d{2})-(\\d{2})(?:[ T](\\d{2}:\\d{2}))?").find(iso) ?: return source.ifBlank { "—" }
+    val (year, month, day, time) = match.destructured
+    val date = "${day.toInt()} ${monthsRu.getOrElse(month.toInt() - 1) { month }} $year"
+    return if (time.isEmpty()) date else "$date, $time"
+  }
+
+  /** Подпись дня для ленты дат: «Завтра, 15 дек», «Ср, 16 дек». */
+  fun dayChipLabel(date: String): String {
+    upcomingDays(2).firstOrNull { it.date == date }?.let { return "${it.weekday}, ${it.label}" }
+    val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = almatyTz }
+    val parsed = runCatching { sdf.parse(date) }.getOrNull() ?: return date
+    val cal = Calendar.getInstance(almatyTz).apply { time = parsed }
+    val weekday = weekdaysRu[cal.get(Calendar.DAY_OF_WEEK) - 1]
+    return "$weekday, ${cal.get(Calendar.DAY_OF_MONTH)} ${monthsRu[cal.get(Calendar.MONTH)]}"
+  }
+
   fun formatSecondsOfDay(seconds: Int): String {
     val safe = seconds.coerceAtLeast(0)
     val h = (safe / 3600) % 24

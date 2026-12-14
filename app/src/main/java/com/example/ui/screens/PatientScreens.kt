@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -61,7 +62,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -80,6 +80,7 @@ import com.example.data.AlmatyDateUtils
 import com.example.model.AppSession
 import com.example.model.AppointmentJournalItem
 import com.example.model.StatusTone
+import com.example.model.isUpcoming
 import com.example.ui.MyDocUiState
 import com.example.ui.MyDocViewModel
 import com.example.ui.PatientTab
@@ -87,6 +88,7 @@ import com.example.ui.components.ClinicHeader
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.RescheduleDialog
 import com.example.ui.components.StatusPill
+import com.example.ui.components.VisitCard
 import com.example.ui.theme.BorderSlate
 import com.example.ui.theme.CoolAlabaster
 import com.example.ui.theme.DarkTeal
@@ -179,7 +181,7 @@ fun PatientHomeScreen(
       ) {
         Text("Предстоящие записи", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
         TextButton(
-          onClick = { viewModel.refreshPatientHome(forceRefresh = true) },
+          onClick = { viewModel.refreshPatientHome() },
           modifier = Modifier.testTag("patient_home_refresh_button"),
         ) {
           Icon(Icons.Filled.Refresh, contentDescription = null, tint = DarkTeal, modifier = Modifier.size(16.dp))
@@ -198,72 +200,61 @@ fun PatientHomeScreen(
         Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
           CircularProgressIndicator(color = MedicalTeal)
         }
-      } else if (uiState.patientAppointments.isEmpty()) {
-        EmptyStateCard(
-          icon = Icons.Filled.CalendarMonth,
-          title = "В этом филиале пока нет записей",
-          description = "Выберите другую клинику сверху или запишитесь к врачу онлайн.",
-          actionLabel = "Записаться онлайн",
-          onAction = { viewModel.setPatientTab(PatientTab.BOOKING) },
-        )
-      } else {
-        uiState.patientAppointments.forEach { appt ->
-          Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = PureWhite),
-            border = BorderStroke(1.dp, BorderSlate),
-          ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                StatusPill(statusCode = appt.status)
-                Text("#${appt.id}", fontSize = 12.sp, color = MutedSlate)
+      } else if (uiState.patientError == null || uiState.patientAppointments.isNotEmpty()) {
+        val now = AlmatyDateUtils.formatAlmatyDateTime().take(16)
+        val (upcoming, past) = uiState.patientAppointments.partition { it.isUpcoming(now) }
+        if (upcoming.isEmpty()) {
+          EmptyStateCard(
+            icon = Icons.Filled.CalendarMonth,
+            title = "Предстоящих записей нет",
+            description = "Выберите другой филиал сверху или запишитесь к врачу.",
+            actionLabel = "Записаться онлайн",
+            onAction = { viewModel.setPatientTab(PatientTab.BOOKING) },
+          )
+        }
+        upcoming.forEach { appt ->
+          VisitCard(appt) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+              Button(
+                onClick = { rescheduleTarget = appt },
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("reschedule_btn_${appt.id}"),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = SoftTeal, contentColor = DarkTeal),
+              ) {
+                Text("Перенести", fontWeight = FontWeight.Bold)
               }
-              Text(appt.serviceName ?: "Консультация специалиста", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = DeepNavy)
-              Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.MedicalServices, contentDescription = null, tint = MutedSlate, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(appt.doctorName ?: "Врач #${appt.masterId ?: "—"}", fontSize = 14.sp, color = MutedSlate)
-              }
-              Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.Schedule, contentDescription = null, tint = DarkTeal, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                  "${appt.day} • ${AlmatyDateUtils.shortTime(appt.timeFrom)} (Asia/Almaty)",
-                  fontSize = 14.sp,
-                  fontWeight = FontWeight.Bold,
-                  color = DarkTeal,
-                )
-              }
-              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                  onClick = { rescheduleTarget = appt },
-                  modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("reschedule_btn_${appt.id}"),
-                  shape = RoundedCornerShape(12.dp),
-                  colors = ButtonDefaults.buttonColors(containerColor = SoftTeal, contentColor = DarkTeal),
-                ) {
-                  Text("Перенести", fontWeight = FontWeight.Bold)
-                }
-                val isCancelling = uiState.cancellingId == appt.id
-                Button(
-                  onClick = { cancelTarget = appt },
-                  enabled = !isCancelling,
-                  modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("cancel_btn_${appt.id}"),
-                  shape = RoundedCornerShape(12.dp),
-                  colors = ButtonDefaults.buttonColors(containerColor = StatusCancelledBg, contentColor = StatusCancelledText),
-                ) {
-                  if (isCancelling) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = StatusCancelledText, strokeWidth = 2.dp)
-                  } else {
-                    Icon(Icons.Filled.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Отменить", fontWeight = FontWeight.Bold)
-                  }
+              val isCancelling = uiState.cancellingId == appt.id
+              Button(
+                onClick = { cancelTarget = appt },
+                enabled = !isCancelling,
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("cancel_btn_${appt.id}"),
+                shape = RoundedCornerShape(12.dp),
+                colors =
+                  ButtonDefaults.buttonColors(
+                    containerColor = StatusCancelledBg,
+                    contentColor = StatusCancelledText,
+                  ),
+              ) {
+                if (isCancelling) {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    color = StatusCancelledText,
+                    strokeWidth = 2.dp,
+                  )
+                } else {
+                  Icon(Icons.Filled.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Spacer(modifier = Modifier.width(4.dp))
+                  Text("Отменить", fontWeight = FontWeight.Bold)
                 }
               }
             }
           }
         }
+        Text("История приёмов (${past.size})", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
+        if (past.isEmpty()) {
+          Text("В этом филиале у вас ещё не было приёмов.", fontSize = 13.sp, color = MutedSlate)
+        }
+        past.asReversed().forEach { VisitCard(it) }
       }
     }
   }
@@ -271,30 +262,11 @@ fun PatientHomeScreen(
   rescheduleTarget?.let { target ->
     RescheduleDialog(
       appointment = target,
-      onLoadSlots = { day ->
-        val servicesList =
-          uiState.services.ifEmpty { viewModel.api.getBookingServices(session.selectedBranchId) }
-        val srv =
-          (target.serviceId?.let { tid -> servicesList.firstOrNull { it.id == tid } })
-            ?: servicesList.firstOrNull()
-        val srvId = target.serviceId ?: srv?.id ?: 0
-        val staffId = target.masterId ?: 0
-        if (srvId > 0 && staffId > 0) {
-          viewModel.api.getBookingAvailability(
-            branchId = session.selectedBranchId,
-            serviceId = srvId,
-            staffId = staffId,
-            day = day,
-            serviceDurationMinutes = srv?.duration,
-          ).slots
-        } else {
-          emptyList()
-        }
-      },
+      onLoadSlots = { day -> viewModel.loadRescheduleSlots(target, day) },
       onDismiss = { rescheduleTarget = null },
       onConfirm = { day, timeFrom, onErr ->
         viewModel.rescheduleAppointment(
-          appointmentId = target.id,
+          appointment = target,
           day = day,
           timeFrom = timeFrom,
           onDone = { rescheduleTarget = null },
@@ -308,10 +280,10 @@ fun PatientHomeScreen(
     AlertDialog(
       onDismissRequest = { cancelTarget = null },
       title = { Text("Отмена записи") },
-      text = { Text("Отменить приём ${target.day} в ${AlmatyDateUtils.shortTime(target.timeFrom)}?") },
+      text = { Text("Отменить приём ${AlmatyDateUtils.formatDateRu(target.day)} в ${target.timeFrom}?") },
       confirmButton = {
         TextButton(onClick = {
-          viewModel.cancelAppointment(target.id)
+          viewModel.cancelAppointment(target)
           cancelTarget = null
         }) {
           Text("Да, отменить", color = StatusCancelledText, fontWeight = FontWeight.Bold)
@@ -334,14 +306,9 @@ fun BookingScreen(
   viewModel: MyDocViewModel,
 ) {
   var serviceQuery by remember { mutableStateOf("") }
-  var comment by remember { mutableStateOf("") }
   val days = remember { AlmatyDateUtils.upcomingDays(7) }
 
-  LaunchedEffect(uiState.bookingStep) {
-    if (uiState.bookingStep == 1) {
-      comment = ""
-    }
-  }
+  BackHandler(enabled = uiState.bookingStep > 1) { viewModel.setBookingStep(uiState.bookingStep - 1) }
 
   Column(modifier = Modifier.fillMaxSize().background(CoolAlabaster)) {
     ClinicHeader(
@@ -390,7 +357,7 @@ fun BookingScreen(
           ) {
             Text("1. Выберите услугу", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
             TextButton(
-              onClick = { viewModel.loadBookingServices(forceRefresh = true) },
+              onClick = { viewModel.loadBookingServices() },
               modifier = Modifier.testTag("booking_services_refresh_button"),
             ) {
               Icon(Icons.Filled.Refresh, contentDescription = null, tint = DarkTeal, modifier = Modifier.size(16.dp))
@@ -502,6 +469,9 @@ fun BookingScreen(
                     Text(doc.fullname, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
                     Text(doc.specialty, fontSize = 13.sp, color = MutedSlate)
                   }
+                  if (doc.price != null) {
+                    Text(AlmatyDateUtils.formatKzt(doc.price), fontSize = 14.sp, fontWeight = FontWeight.Bold, color = DarkTeal)
+                  }
                 }
               }
             }
@@ -527,10 +497,7 @@ fun BookingScreen(
             if (uiState.availableDates.isNotEmpty()) {
               (listOf(uiState.bookingDay) + uiState.availableDates.take(14))
                 .distinct()
-                .map { d ->
-                  val match = days.firstOrNull { it.date == d }
-                  if (match != null) d to "${match.weekday}, ${match.label}" else d to d
-                }
+                .map { d -> d to AlmatyDateUtils.dayChipLabel(d) }
             } else {
               days.map { it.date to "${it.weekday}, ${it.label}" }
             }
@@ -584,25 +551,18 @@ fun BookingScreen(
               Text("Услуга: ${uiState.selectedService?.name}", color = DeepNavy)
               Text("Врач: ${uiState.selectedStaff?.fullname}", color = DeepNavy)
               Text(
-                "Дата и время: ${uiState.bookingDay} • ${AlmatyDateUtils.shortTime(uiState.selectedSlot?.timeFrom)}",
+                "Дата и время: ${AlmatyDateUtils.formatDateRu(uiState.bookingDay)}, ${AlmatyDateUtils.shortTime(uiState.selectedSlot?.timeFrom)}",
                 fontWeight = FontWeight.Bold,
                 color = DarkTeal,
               )
-              if (uiState.selectedService?.price != null) {
-                Text("Стоимость: ${AlmatyDateUtils.formatKzt(uiState.selectedService.price)}", fontWeight = FontWeight.Bold, color = DeepNavy)
+              val price = uiState.selectedStaff?.price ?: uiState.selectedService?.price
+              if (price != null) {
+                Text("Стоимость: ${AlmatyDateUtils.formatKzt(price)}", fontWeight = FontWeight.Bold, color = DeepNavy)
               }
             }
           }
-          OutlinedTextField(
-            value = comment,
-            onValueChange = { comment = it },
-            label = { Text("Комментарий для клиники (необязательно)") },
-            minLines = 3,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth(),
-          )
           Button(
-            onClick = { viewModel.confirmBooking(comment) },
+            onClick = { viewModel.confirmBooking() },
             enabled = !uiState.bookingLoading,
             shape = RoundedCornerShape(12.dp),
             colors = ButtonDefaults.buttonColors(containerColor = MedicalTeal, contentColor = PureWhite),
@@ -679,9 +639,9 @@ fun MedicalRecordScreen(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
       ) {
-        Text("Данные с MyDoc API", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MutedSlate)
+        Text("Данные MyDoc", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MutedSlate)
         TextButton(
-          onClick = { viewModel.loadMedcardData(forceRefresh = true) },
+          onClick = { viewModel.loadMedcardData() },
           modifier = Modifier.testTag("medcard_refresh_button"),
         ) {
           Icon(Icons.Filled.Refresh, contentDescription = null, tint = DarkTeal, modifier = Modifier.size(16.dp))
@@ -720,11 +680,11 @@ fun MedicalRecordScreen(
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                       Column(modifier = Modifier.weight(1f)) {
                         Text(exam.serviceName ?: "Приём врача", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = DeepNavy)
-                        Text("${exam.doctorName ?: "Специалист"} • ${exam.createdAt}", fontSize = 12.sp, color = MutedSlate)
+                        Text("${exam.doctorName ?: "Специалист"} • ${AlmatyDateUtils.formatDateRu(exam.createdAt)}", fontSize = 12.sp, color = MutedSlate)
                       }
                       StatusPill(
-                        labelOverride = if (exam.isLocalStub) "Локальный протокол" else "Подтверждено",
-                        toneOverride = if (exam.isLocalStub) StatusTone.PENDING else StatusTone.CONFIRMED,
+                        labelOverride = "Осмотр",
+                        toneOverride = StatusTone.CONFIRMED,
                       )
                     }
                     exam.details.forEach { grp ->
@@ -768,7 +728,7 @@ fun MedicalRecordScreen(
                       Text(AlmatyDateUtils.formatKzt(chk.amount), fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = DeepNavy)
                       StatusPill(labelOverride = "Чек ОФД", toneOverride = StatusTone.PREPAID)
                     }
-                    Text("${chk.createdAt} ${chk.fiscalNumber?.let { "• ФП $it" } ?: ""}", fontSize = 12.sp, color = MutedSlate)
+                    Text("${AlmatyDateUtils.formatDateRu(chk.createdAt)} ${chk.fiscalNumber?.let { "• ФП $it" } ?: ""}", fontSize = 12.sp, color = MutedSlate)
                     if (!chk.url.isNullOrBlank()) {
                       Button(
                         onClick = {
@@ -806,16 +766,19 @@ fun MedicalRecordScreen(
                   Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                       Text(AlmatyDateUtils.formatKzt(pay.amount), fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = DeepNavy)
-                      StatusPill(labelOverride = pay.paymentType, toneOverride = StatusTone.CONFIRMED)
+                      StatusPill(
+                        labelOverride = pay.paymentType,
+                        toneOverride = if (pay.isIncome) StatusTone.CONFIRMED else StatusTone.PENDING,
+                      )
                     }
-                    Text(pay.createdAt, fontSize = 12.sp, color = MutedSlate)
+                    Text(AlmatyDateUtils.formatDateRu(pay.createdAt), fontSize = 12.sp, color = MutedSlate)
                   }
                 }
               }
             }
           }
           2 -> {
-            val totalPaid = uiState.payments.sumOf { it.amount }
+            val totalPaid = uiState.payments.filter { it.isIncome }.sumOf { it.amount }
             val uziRecords =
               uiState.exams.filter { rec ->
                 val title = (rec.serviceName ?: "") + rec.details.joinToString(" ") { it.groupName }
@@ -829,17 +792,17 @@ fun MedicalRecordScreen(
               border = BorderStroke(1.dp, BorderSlate),
             ) {
               Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Финансовая сводка филиала", fontSize = 13.sp, color = MutedSlate)
+                Text("Оплачено в этом филиале", fontSize = 13.sp, color = MutedSlate)
                 Text(AlmatyDateUtils.formatKzt(totalPaid), fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, color = DarkTeal)
                 Text(
-                  "Оплат в API: ${uiState.payments.size} • Чеков ОФД: ${uiState.checks.size}",
+                  "Платежей: ${uiState.payments.size} • Чеков ОФД: ${uiState.checks.size}",
                   fontSize = 13.sp,
                   color = MutedSlate,
                 )
               }
             }
 
-            Text("Протоколы УЗИ из API (${uziRecords.size})", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
+            Text("Протоколы УЗИ (${uziRecords.size})", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
             if (uziRecords.isEmpty()) {
               EmptyStateCard(
                 icon = Icons.Filled.Favorite,
@@ -858,7 +821,7 @@ fun MedicalRecordScreen(
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                       Column(modifier = Modifier.weight(1f)) {
                         Text(rec.serviceName ?: "УЗИ", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = DeepNavy)
-                        Text("${rec.doctorName ?: "Специалист"} • ${rec.createdAt}", fontSize = 12.sp, color = MutedSlate)
+                        Text("${rec.doctorName ?: "Специалист"} • ${AlmatyDateUtils.formatDateRu(rec.createdAt)}", fontSize = 12.sp, color = MutedSlate)
                       }
                       StatusPill(labelOverride = "УЗИ", toneOverride = StatusTone.PREPAID)
                     }
@@ -993,11 +956,11 @@ fun PatientProfileScreen(
         if (uiState.syncingAll) {
           CircularProgressIndicator(modifier = Modifier.size(18.dp), color = DarkTeal, strokeWidth = 2.dp)
           Spacer(modifier = Modifier.width(8.dp))
-          Text("Синхронизация с api.my-doc.kz...", fontWeight = FontWeight.Bold)
+          Text("Обновляем данные MyDoc...", fontWeight = FontWeight.Bold)
         } else {
           Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(modifier = Modifier.width(8.dp))
-          Text("Подтянуть обновления с API MyDoc", fontWeight = FontWeight.Bold)
+          Text("Обновить данные MyDoc", fontWeight = FontWeight.Bold)
         }
       }
 
