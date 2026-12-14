@@ -4,7 +4,6 @@ import {
   Alert,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
   TextInput,
   TouchableOpacity,
@@ -16,34 +15,38 @@ import {
   FileText,
   Phone,
   ShieldCheck,
-  Stamp,
   User,
 } from 'lucide-react-native';
 import { mydocApi } from '../../api/mydocApi';
 import { EmptyState } from '../../components/EmptyState';
 import { StatusPill } from '../../components/StatusPill';
+import { VisitCard } from '../../components/VisitCard';
 import { localStore } from '../../storage/localStore';
 import { COLORS, commonStyles } from '../../theme/theme';
 import {
+  AppointmentJournalItem,
+  Branch,
   DoctorUser,
   Patient,
   PatientSeeingRecord,
 } from '../../types/mydoc';
-import { formatAlmatyDateTime } from '../../utils/almatyDate';
+import { formatAlmatyDateTime, formatDateRu, formatDateTimeRu } from '../../utils/almatyDate';
 
 interface PatientDetailDoctorScreenProps {
   patientId: number;
   fallbackName?: string;
   doctor: DoctorUser;
+  branches: Branch[];
   selectedBranchId: number;
   onBack: () => void;
 }
 
 export const PatientDetailDoctorScreen: React.FC<
   PatientDetailDoctorScreenProps
-> = ({ patientId, fallbackName, doctor, selectedBranchId, onBack }) => {
+> = ({ patientId, fallbackName, doctor, branches, selectedBranchId, onBack }) => {
   const [patient, setPatient] = useState<Patient | null>(null);
   const [history, setHistory] = useState<PatientSeeingRecord[]>([]);
+  const [visits, setVisits] = useState<AppointmentJournalItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -52,15 +55,16 @@ export const PatientDetailDoctorScreen: React.FC<
   const [objective, setObjective] = useState('');
   const [diagnosis, setDiagnosis] = useState('');
   const [recommendations, setRecommendations] = useState('');
-  const [attachSignatureStamp, setAttachSignatureStamp] = useState(true);
+  const [showAllVisits, setShowAllVisits] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const loadPatientAndHistory = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [patRes, seeingRes, localRes] = await Promise.allSettled([
+      const [patRes, journalRes, seeingRes, localRes] = await Promise.allSettled([
         mydocApi.getPatientById(patientId),
+        mydocApi.getJournal({ patient_id: patientId }),
         mydocApi.getPatientSeeing(patientId),
         localStore.getLocalProtocols(patientId),
       ]);
@@ -68,9 +72,16 @@ export const PatientDetailDoctorScreen: React.FC<
       const remoteSeeing = seeingRes.status === 'fulfilled' ? seeingRes.value : [];
       const localSeeing = localRes.status === 'fulfilled' ? localRes.value : [];
       setPatient(pat);
+      setVisits(
+        journalRes.status === 'fulfilled'
+          ? [...journalRes.value].sort((a, b) =>
+              `${b.day} ${b.time_from}`.localeCompare(`${a.day} ${a.time_from}`)
+            )
+          : []
+      );
       setHistory([...localSeeing, ...remoteSeeing]);
 
-      const firstRejected = [patRes, seeingRes].find(
+      const firstRejected = [patRes, journalRes, seeingRes].find(
         (r): r is PromiseRejectedResult => r.status === 'rejected'
       );
       if (firstRejected) {
@@ -108,35 +119,22 @@ export const PatientDetailDoctorScreen: React.FC<
         service_name: 'Протокол осмотра врача',
         created_at: formatAlmatyDateTime(),
         isLocalStub: true,
-        hasSignatureStamp: attachSignatureStamp,
         details: [
           {
             group_name: 'Клинический осмотр',
             data: [
-              { label: 'Жалобы', value: complaints.trim() || 'Не предъявляет' },
-              {
-                label: 'Объективный осмотр',
-                value: objective.trim() || 'Без особенностей',
-              },
-            ],
+              { label: 'Жалобы', value: complaints.trim() },
+              { label: 'Объективный осмотр', value: objective.trim() },
+            ].filter((d) => d.value),
           },
           {
             group_name: 'Заключение и план',
             data: [
-              { label: 'Диагноз', value: diagnosis.trim() || 'Уточняется' },
-              {
-                label: 'Назначения и рекомендации',
-                value: recommendations.trim() || 'Наблюдение в динамике',
-              },
-              {
-                label: 'ЭЦП и печать',
-                value: attachSignatureStamp
-                  ? 'PNG подпись и печать врача прикреплены'
-                  : 'Не прикреплены',
-              },
-            ],
+              { label: 'Диагноз', value: diagnosis.trim() },
+              { label: 'Назначения и рекомендации', value: recommendations.trim() },
+            ].filter((d) => d.value),
           },
-        ],
+        ].filter((g) => g.data.length > 0),
       };
 
       const updatedLocal = await localStore.saveLocalProtocol(
@@ -152,13 +150,18 @@ export const PatientDetailDoctorScreen: React.FC<
       setDiagnosis('');
       setRecommendations('');
       Alert.alert(
-        'Протокол сохранён',
-        'Протокол добавлен в историю осмотров пациента (локальное хранилище).'
+        'Черновик сохранён',
+        'Черновик хранится на этом устройстве и в MyDoc не отправлен.'
       );
     } finally {
       setSaving(false);
     }
   };
+
+  const now = formatAlmatyDateTime().slice(0, 16);
+  const pastVisits = visits.filter(
+    (v) => !v.is_cancelled && `${v.day} ${v.time_from}` <= now
+  );
 
   return (
     <View style={commonStyles.screen}>
@@ -216,15 +219,111 @@ export const PatientDetailDoctorScreen: React.FC<
                   Телефон: {patient?.phone || 'Не указан'}
                 </Text>
               </View>
+              <View style={styles.metaRow}>
+                <User size={16} color={COLORS.primaryDark} />
+                <Text style={styles.metaText}>
+                  {patient?.birth_date
+                    ? `Дата рождения: ${formatDateRu(patient.birth_date)}`
+                    : 'Дата рождения не указана'}
+                  {patient?.sex === 1 ? ' • мужской' : patient?.sex === 0 ? ' • женский' : ''}
+                </Text>
+              </View>
+              {patient?.address ? (
+                <Text style={styles.metaText}>Адрес: {patient.address}</Text>
+              ) : null}
+              {patient?.registered_at ? (
+                <Text style={commonStyles.mutedText}>
+                  Карта создана {formatDateRu(patient.registered_at)}
+                </Text>
+              ) : null}
             </View>
+
+            <Text style={commonStyles.sectionTitle}>
+              История приёмов ({pastVisits.length})
+            </Text>
+            {visits.length === 0 ? (
+              <Text style={commonStyles.mutedText}>Записей в журнале нет.</Text>
+            ) : (
+              <>
+                {(showAllVisits ? visits : pastVisits.slice(0, 5)).map((visit) => (
+                  <VisitCard
+                    key={String(visit.id)}
+                    visit={visit}
+                    branchName={branches.find((b) => b.id === visit.branch_id)?.name}
+                  />
+                ))}
+                {visits.length > Math.min(5, pastVisits.length) ? (
+                  <TouchableOpacity
+                    style={commonStyles.outlineButton}
+                    onPress={() => setShowAllVisits((v) => !v)}
+                  >
+                    <Text style={commonStyles.outlineButtonText}>
+                      {showAllVisits ? 'Свернуть' : `Все записи с будущими и отменёнными (${visits.length})`}
+                    </Text>
+                  </TouchableOpacity>
+                ) : null}
+              </>
+            )}
+
+            {/* History */}
+            <Text style={commonStyles.sectionTitle}>
+              История осмотров ({history.length})
+            </Text>
+
+            {history.length === 0 ? (
+              <EmptyState
+                icon={<FileText size={24} color={COLORS.primaryDark} />}
+                title="Осмотров пока нет"
+                description="В MyDoc нет протоколов осмотра этого пациента."
+              />
+            ) : (
+              history.map((rec) => (
+                <View
+                  key={String(rec.id)}
+                  style={[commonStyles.card, styles.historyCard]}
+                >
+                  <View style={styles.historyHeader}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.historyTitle}>
+                        {rec.service_name ?? 'Осмотр специалиста'}
+                      </Text>
+                      <Text style={commonStyles.mutedText}>
+                        {rec.doctor_name ?? 'Врач'} • {formatDateTimeRu(rec.created_at)}
+                      </Text>
+                    </View>
+                  </View>
+
+                  {rec.isLocalStub ? (
+                    <StatusPill
+                      labelOverride="Хранится на устройстве, в MyDoc не отправляется"
+                      toneOverride="pending"
+                    />
+                  ) : null}
+
+                  {rec.details.map((grp, idx) => (
+                    <View key={idx} style={styles.groupBox}>
+                      <Text style={styles.groupName}>{grp.group_name}</Text>
+                      {grp.data.map((d, dIdx) => (
+                        <Text key={dIdx} style={styles.detailLine}>
+                          {d.label ? (
+                            <Text style={{ fontWeight: '700' }}>{d.label}: </Text>
+                          ) : null}
+                          {d.value}
+                        </Text>
+                      ))}
+                    </View>
+                  ))}
+                </View>
+              ))
+            )}
 
             {/* New Protocol Form */}
             <View style={[commonStyles.card, styles.formCard]}>
               <Text style={commonStyles.sectionTitle}>
-                Новый протокол осмотра
+                Черновик протокола осмотра
               </Text>
               <StatusPill
-                labelOverride="Локальная заглушка (POST /patient-seeing в разработке API)"
+                labelOverride="Хранится на устройстве, в MyDoc не отправляется"
                 toneOverride="pending"
               />
 
@@ -278,26 +377,6 @@ export const PatientDetailDoctorScreen: React.FC<
                 />
               </View>
 
-              <View style={styles.switchRow}>
-                <View style={styles.switchLeft}>
-                  <Stamp size={18} color={COLORS.primaryDark} />
-                  <Text style={styles.switchLabel}>
-                    Прикрепить PNG подпись и печать врача
-                  </Text>
-                </View>
-                <Switch
-                  value={attachSignatureStamp}
-                  onValueChange={setAttachSignatureStamp}
-                  trackColor={{
-                    false: COLORS.border,
-                    true: COLORS.primarySoft,
-                  }}
-                  thumbColor={
-                    attachSignatureStamp ? COLORS.primary : COLORS.textMuted
-                  }
-                />
-              </View>
-
               <TouchableOpacity
                 style={[commonStyles.primaryButton, saving && { opacity: 0.7 }]}
                 onPress={() => void handleSaveProtocol()}
@@ -309,64 +388,12 @@ export const PatientDetailDoctorScreen: React.FC<
                   <>
                     <CheckCircle2 size={18} color={COLORS.white} />
                     <Text style={commonStyles.primaryButtonText}>
-                      Сохранить протокол
+                      Сохранить черновик
                     </Text>
                   </>
                 )}
               </TouchableOpacity>
             </View>
-
-            {/* History */}
-            <Text style={commonStyles.sectionTitle}>
-              История осмотров ({history.length})
-            </Text>
-
-            {history.length === 0 ? (
-              <EmptyState
-                icon={<FileText size={24} color={COLORS.primaryDark} />}
-                title="Осмотров пока нет"
-                description="Заполните шаблон выше, чтобы сохранить первый протокол осмотра."
-              />
-            ) : (
-              history.map((rec) => (
-                <View
-                  key={String(rec.id)}
-                  style={[commonStyles.card, styles.historyCard]}
-                >
-                  <View style={styles.historyHeader}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.historyTitle}>
-                        {rec.service_name ?? 'Осмотр специалиста'}
-                      </Text>
-                      <Text style={commonStyles.mutedText}>
-                        {rec.doctor_name ?? 'Врач'} • {rec.created_at}
-                      </Text>
-                    </View>
-                  </View>
-
-                  {rec.isLocalStub ? (
-                    <StatusPill
-                      labelOverride="Локальная заглушка (POST /patient-seeing в разработке API)"
-                      toneOverride="pending"
-                    />
-                  ) : null}
-
-                  {rec.details.map((grp, idx) => (
-                    <View key={idx} style={styles.groupBox}>
-                      <Text style={styles.groupName}>{grp.group_name}</Text>
-                      {grp.data.map((d, dIdx) => (
-                        <Text key={dIdx} style={styles.detailLine}>
-                          <Text style={{ fontWeight: '700' }}>
-                            {d.label ?? d.name}:{' '}
-                          </Text>
-                          {d.value}
-                        </Text>
-                      ))}
-                    </View>
-                  ))}
-                </View>
-              ))
-            )}
           </>
         )}
       </ScrollView>

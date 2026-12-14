@@ -12,7 +12,13 @@ import { Calendar, Clock, X } from 'lucide-react-native';
 import { mydocApi } from '../api/mydocApi';
 import { COLORS, commonStyles } from '../theme/theme';
 import { AppointmentJournalItem, BookingSlot } from '../types/mydoc';
-import { formatShortTime, getUpcomingAlmatyDays } from '../utils/almatyDate';
+import {
+  formatDateRu,
+  formatShortTime,
+  getUpcomingAlmatyDays,
+  parseTimeToSecondsOfDay,
+  toDayChip,
+} from '../utils/almatyDate';
 
 interface RescheduleModalProps {
   visible: boolean;
@@ -57,22 +63,26 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
       setError(null);
       setSelectedTime(null);
       try {
-        const services = await mydocApi.getBookingServices(branchId);
-        const srv =
-          (appointment.service_id
-            ? services.find((s) => s.id === appointment.service_id)
-            : undefined) ?? services[0];
-        const srvId = appointment.service_id ?? srv?.id;
-        if (srvId && appointment.master_id) {
+        const from = parseTimeToSecondsOfDay(appointment.time_from);
+        const to = parseTimeToSecondsOfDay(appointment.time_to);
+        const durationMinutes =
+          from !== null && to !== null && to > from ? (to - from) / 60 : undefined;
+        if (appointment.service_ids.length > 0 && appointment.master_id) {
           const fetched = await mydocApi.getBookingAvailabilityWithDates(
             branchId,
-            srvId,
+            appointment.service_ids,
             appointment.master_id,
             selectedDay,
-            srv?.duration
+            durationMinutes
           );
           if (active) {
             setAvailableDates(fetched.available_dates);
+            // Сегодня приёма нет — сразу открываем ближайший доступный день.
+            const firstDate = fetched.available_dates[0];
+            if (selectedDay === days[0].date && firstDate && firstDate > selectedDay) {
+              setSelectedDay(firstDate);
+              return;
+            }
             setSlots(fetched.slots.filter((s) => s.available));
           }
         } else if (active) {
@@ -97,12 +107,13 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
   }, [visible, appointment, branchId, selectedDay]);
 
   const handleConfirm = async () => {
-    if (!appointment || !selectedTime) return;
+    if (!appointment?.master_id || !selectedTime) return;
     setSubmitting(true);
     setError(null);
     try {
       await mydocApi.rescheduleAppointment(appointment.id, {
-        branch_id: branchId,
+        master_id: appointment.master_id,
+        service_ids: appointment.service_ids,
         day: selectedDay,
         time_from: selectedTime,
       });
@@ -135,12 +146,14 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
             <Text style={styles.subtitle}>
               {appointment.service_name ?? 'Приём специалиста'} •{' '}
               {appointment.doctor_name ?? 'Врач'}
+              {'\n'}Сейчас: {formatDateRu(appointment.day)},{' '}
+              {formatShortTime(appointment.time_from)}
             </Text>
           ) : null}
 
           <View style={styles.sectionLabelRow}>
             <Calendar size={16} color={COLORS.primaryDark} />
-            <Text style={styles.sectionLabel}>Новая дата (Asia/Almaty)</Text>
+            <Text style={styles.sectionLabel}>Новая дата</Text>
           </View>
 
           <ScrollView
@@ -149,9 +162,9 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
             contentContainerStyle={styles.daysRow}
           >
             {(availableDates.length > 0
-              ? Array.from(new Set([selectedDay, ...availableDates.slice(0, 14)])).map((dateStr) => {
+              ? Array.from(new Set([selectedDay, ...availableDates.slice(0, 14)])).sort().map((dateStr) => {
                   const matched = days.find((d) => d.date === dateStr);
-                  return matched ?? { date: dateStr, weekday: 'Доступно', label: dateStr };
+                  return matched ?? toDayChip(dateStr);
                 })
               : days
             ).map((d) => {
@@ -188,14 +201,17 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
           {loadingSlots ? (
             <View style={styles.loadingBox}>
               <ActivityIndicator color={COLORS.primary} />
-              <Text style={commonStyles.mutedText}>Загружаем слоты из API...</Text>
+              <Text style={commonStyles.mutedText}>Загружаем свободное время...</Text>
             </View>
           ) : slots.length === 0 ? (
             <Text style={commonStyles.mutedText}>
-              На выбранную дату свободных слотов в API нет.
+              На эту дату свободного времени нет. Выберите другую.
             </Text>
           ) : (
-            <View style={styles.slotsGrid}>
+            <ScrollView
+              style={styles.slotsScroll}
+              contentContainerStyle={styles.slotsGrid}
+            >
               {slots.map((slot) => {
                 const active = selectedTime === slot.time_from;
                 return (
@@ -215,7 +231,7 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
                   </TouchableOpacity>
                 );
               })}
-            </View>
+            </ScrollView>
           )}
 
           {error ? <Text style={styles.errorText}>{error}</Text> : null}
@@ -254,6 +270,7 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     padding: 20,
+    paddingBottom: 36,
     gap: 12,
   },
   header: {
@@ -325,6 +342,10 @@ const styles = StyleSheet.create({
     paddingVertical: 20,
     alignItems: 'center',
     gap: 8,
+  },
+  slotsScroll: {
+    flexGrow: 0,
+    maxHeight: 220,
   },
   slotsGrid: {
     flexDirection: 'row',

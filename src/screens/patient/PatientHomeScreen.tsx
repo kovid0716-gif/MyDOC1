@@ -12,19 +12,21 @@ import {
 import {
   Calendar,
   CalendarPlus,
-  Clock,
   RefreshCw,
-  Stethoscope,
   XCircle,
 } from 'lucide-react-native';
 import { mydocApi } from '../../api/mydocApi';
 import { ClinicHeader } from '../../components/ClinicHeader';
 import { EmptyState } from '../../components/EmptyState';
 import { RescheduleModal } from '../../components/RescheduleModal';
-import { StatusPill } from '../../components/StatusPill';
+import { VisitCard } from '../../components/VisitCard';
 import { COLORS, commonStyles } from '../../theme/theme';
 import { AppointmentJournalItem, Branch, Patient } from '../../types/mydoc';
-import { formatShortTime } from '../../utils/almatyDate';
+import {
+  formatAlmatyDateTime,
+  formatDateRu,
+  formatShortTime,
+} from '../../utils/almatyDate';
 
 interface PatientHomeScreenProps {
   patient: Patient;
@@ -58,7 +60,6 @@ export const PatientHomeScreen: React.FC<PatientHomeScreenProps> = ({
         const list = await mydocApi.getJournal({
           branch_id: selectedBranchId,
           patient_id: patient.id,
-          forceRefresh: isRefresh,
         });
         const sorted = [...list].sort((a, b) =>
           `${a.day} ${a.time_from}`.localeCompare(`${b.day} ${b.time_from}`)
@@ -83,7 +84,7 @@ export const PatientHomeScreen: React.FC<PatientHomeScreenProps> = ({
   const handleCancel = (item: AppointmentJournalItem) => {
     Alert.alert(
       'Отмена записи',
-      `Отменить приём ${item.day} в ${formatShortTime(item.time_from)}?`,
+      `Отменить приём ${formatDateRu(item.day)} в ${formatShortTime(item.time_from)}?`,
       [
         { text: 'Нет', style: 'cancel' },
         {
@@ -111,6 +112,15 @@ export const PatientHomeScreen: React.FC<PatientHomeScreenProps> = ({
       ]
     );
   };
+
+  // Записи отсортированы по возрастанию; сравниваем со временем Алматы.
+  const now = formatAlmatyDateTime().slice(0, 16);
+  const isUpcoming = (a: AppointmentJournalItem) =>
+    !a.is_cancelled &&
+    (a.status === 1 || a.status === 4 || a.status === 5) &&
+    `${a.day} ${a.time_from}` > now;
+  const upcoming = appointments.filter(isUpcoming);
+  const history = appointments.filter((a) => !isUpcoming(a)).reverse();
 
   return (
     <View style={commonStyles.screen}>
@@ -174,67 +184,62 @@ export const PatientHomeScreen: React.FC<PatientHomeScreenProps> = ({
               Загружаем расписание филиала...
             </Text>
           </View>
-        ) : appointments.length === 0 ? (
-          <EmptyState
-            icon={<Calendar size={26} color={COLORS.primaryDark} />}
-            title="В этом филиале пока нет записей"
-            description="Выберите другую клинику сверху или запишитесь к врачу прямо сейчас."
-            actionLabel="Записаться онлайн"
-            onAction={onOpenBooking}
-          />
-        ) : (
-          appointments.map((item) => (
-            <View key={String(item.id)} style={[commonStyles.card, styles.apptCard]}>
-              <View style={styles.apptTop}>
-                <StatusPill statusCode={item.status} />
-                <Text style={styles.apptId}>#{item.id}</Text>
-              </View>
+        ) : error && appointments.length === 0 ? null : (
+          <>
+            {upcoming.length === 0 ? (
+              <EmptyState
+                icon={<Calendar size={26} color={COLORS.primaryDark} />}
+                title="Предстоящих записей нет"
+                description="Выберите другой филиал сверху или запишитесь к врачу."
+                actionLabel="Записаться онлайн"
+                onAction={onOpenBooking}
+              />
+            ) : (
+              upcoming.map((item) => (
+                <VisitCard key={String(item.id)} visit={item}>
+                  <View style={styles.actionsRow}>
+                    <TouchableOpacity
+                      style={[commonStyles.secondaryButton, { flex: 1 }]}
+                      onPress={() => setRescheduleTarget(item)}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={commonStyles.secondaryButtonText}>Перенести</Text>
+                    </TouchableOpacity>
 
-              <Text style={styles.serviceTitle}>
-                {item.service_name ?? 'Консультация специалиста'}
+                    <TouchableOpacity
+                      style={[styles.cancelBtn, { flex: 1 }]}
+                      onPress={() => handleCancel(item)}
+                      disabled={cancellingId === item.id}
+                      activeOpacity={0.8}
+                    >
+                      {cancellingId === item.id ? (
+                        <ActivityIndicator
+                          size="small"
+                          color={COLORS.statusCancelledText}
+                        />
+                      ) : (
+                        <>
+                          <XCircle size={16} color={COLORS.statusCancelledText} />
+                          <Text style={styles.cancelBtnText}>Отменить</Text>
+                        </>
+                      )}
+                    </TouchableOpacity>
+                  </View>
+                </VisitCard>
+              ))
+            )}
+
+            <Text style={commonStyles.sectionTitle}>
+              История приёмов ({history.length})
+            </Text>
+            {history.length === 0 ? (
+              <Text style={commonStyles.mutedText}>
+                В этом филиале у вас ещё не было приёмов.
               </Text>
-
-              <View style={styles.metaRow}>
-                <Stethoscope size={15} color={COLORS.textSecondary} />
-                <Text style={styles.metaText}>
-                  {item.doctor_name ?? `Врач #${item.master_id ?? '—'}`}
-                </Text>
-              </View>
-
-              <View style={styles.metaRow}>
-                <Clock size={15} color={COLORS.primaryDark} />
-                <Text style={styles.dateTimeText}>
-                  {item.day} • {formatShortTime(item.time_from)} (Asia/Almaty)
-                </Text>
-              </View>
-
-              <View style={styles.actionsRow}>
-                <TouchableOpacity
-                  style={[commonStyles.secondaryButton, { flex: 1 }]}
-                  onPress={() => setRescheduleTarget(item)}
-                  activeOpacity={0.8}
-                >
-                  <Text style={commonStyles.secondaryButtonText}>Перенести</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={[styles.cancelBtn, { flex: 1 }]}
-                  onPress={() => handleCancel(item)}
-                  disabled={cancellingId === item.id}
-                  activeOpacity={0.8}
-                >
-                  {cancellingId === item.id ? (
-                    <ActivityIndicator size="small" color={COLORS.statusCancelledText} />
-                  ) : (
-                    <>
-                      <XCircle size={16} color={COLORS.statusCancelledText} />
-                      <Text style={styles.cancelBtnText}>Отменить</Text>
-                    </>
-                  )}
-                </TouchableOpacity>
-              </View>
-            </View>
-          ))
+            ) : (
+              history.map((item) => <VisitCard key={String(item.id)} visit={item} />)
+            )}
+          </>
         )}
       </ScrollView>
 

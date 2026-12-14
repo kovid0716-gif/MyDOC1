@@ -5,6 +5,7 @@ import {
   BookingService,
   BookingSlot,
   BookingStaffMember,
+  BranchPatient,
   Branch,
   Country,
   CreateAppointmentPayload,
@@ -16,9 +17,10 @@ import {
   PatientSeeingRecord,
   PatientSource,
   PaymentCheck,
-  UserPosition,
 } from '../types/mydoc';
 import {
+  formatAlmatyDate,
+  formatAlmatyDateTime,
   formatSecondsOfDay,
   formatShortTime,
   formatUnixDayToAlmaty,
@@ -30,8 +32,13 @@ const BASE_URL = 'https://api.my-doc.kz/api';
 const API_TOKEN = 'test-hkt-4c3a-8f1e-5d7c-9a2b4e6fqwee';
 const MIN_REQUEST_INTERVAL_MS = 2100;
 
-const CACHE_PREFIX = '@mydoc_cache_v4_';
-const CACHE_TTL_MS = 1000 * 60 * 2;
+const CACHE_PREFIX = '@mydoc_cache_v5_';
+// Справочники (филиалы, врачи, услуги) меняются редко; записи, пациенты и
+// осмотры не кэшируются и всегда запрашиваются с сервера.
+const CACHE_TTL_MS = 1000 * 60 * 60 * 6;
+const REQUEST_TIMEOUT_MS = 20_000;
+const PAGE_LIMIT = 100;
+const MAX_PAGES = 20;
 
 export interface QueueStatus {
   isSyncing: boolean;
@@ -144,13 +151,28 @@ async function queuedRequest<T>(
       headers['Content-Type'] = 'application/json';
     }
 
-    const response = await fetch(url, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(url, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
+      });
+      text = await response.text();
+    } catch {
+      throw new Error(
+        method === 'GET'
+          ? 'Нет связи с сервером MyDoc. Проверьте интернет и нажмите «Обновить».'
+          : 'Нет ответа от сервера MyDoc. Обновите список записей, прежде чем повторять действие.'
+      );
+    } finally {
+      clearTimeout(timer);
+    }
 
-    const text = await response.text();
     let parsed: unknown = null;
     if (text) {
       try {
@@ -203,6 +225,45 @@ function extractArray(raw: unknown): Record<string, unknown>[] {
   return [];
 }
 
+function getPagination(raw: unknown): Record<string, unknown> {
+  const node = raw && typeof raw === 'object' ? (raw as Record<string, unknown>).Pagination : null;
+  return node && typeof node === 'object' ? (node as Record<string, unknown>) : {};
+}
+
+/** Загружает все страницы списка: и курсорную, и офсетную пагинацию MyDoc. */
+async function fetchAll(
+  path: string,
+  params: Record<string, string | number | undefined> = {}
+): Promise<Record<string, unknown>[]> {
+  const rows: Record<string, unknown>[] = [];
+  let cursor: string | undefined;
+  let page = 1;
+  for (let i = 0; i < MAX_PAGES; i++) {
+    const query = new URLSearchParams();
+    Object.entries(params).forEach(([key, value]) => {
+      if (value !== undefined) query.set(key, String(value));
+    });
+    query.set('limit', String(PAGE_LIMIT));
+    if (cursor) query.set('cursor', cursor);
+    else if (page > 1) query.set('page', String(page));
+
+    const raw = await queuedRequest<unknown>(`${path}?${query.toString()}`);
+    rows.push(...extractArray(raw));
+
+    const pagination = getPagination(raw);
+    if (pagination.HasMore === true && pagination.NextCursor) {
+      cursor = String(pagination.NextCursor);
+    } else if (Number(pagination.TotalPages ?? 0) > page) {
+      page += 1;
+    } else {
+      break;
+    }
+  }
+  return rows;
+}
+
+const inFlight = new Map<string, Promise<unknown>>();
+
 async function getCachedOrFetch<T>(
   cacheKey: string,
   fetcher: () => Promise<T>,
@@ -223,7 +284,17 @@ async function getCachedOrFetch<T>(
     }
   }
 
-  const fresh = await fetcher();
+  // Параллельные экраны ждут один и тот же запрос, а не дублируют его в очереди.
+  const pending = inFlight.get(fullKey);
+  if (pending) return pending as Promise<T>;
+  const request = fetcher();
+  inFlight.set(fullKey, request);
+  let fresh: T;
+  try {
+    fresh = await request;
+  } finally {
+    inFlight.delete(fullKey);
+  }
   try {
     await AsyncStorage.setItem(
       fullKey,
@@ -251,6 +322,11 @@ function mapPatient(r: Record<string, unknown>): Patient {
     branch_id: r.branch_id ? Number(r.branch_id) : undefined,
     birth_date: r.dob ? String(r.dob) : r.birth_date ? String(r.birth_date) : undefined,
     email: r.email ? String(r.email) : undefined,
+    sex: r.sex === null || r.sex === undefined || r.sex === '' ? undefined : Number(r.sex),
+    address: [r.address, r.flat_num].filter(Boolean).map(String).join(', ') || undefined,
+    registered_at: Number(r.createdate ?? 0) > 0
+      ? formatUnixDayToAlmaty(Number(r.createdate))
+      : undefined,
   };
 }
 
@@ -296,51 +372,73 @@ function cleanHtmlText(input: string): string {
     .trim();
 }
 
-function parsePhpSerializedEntries(serialized: string): PatientSeeingDetailItem[] {
-  if (!serialized.startsWith('a:')) return [];
-  const rows: PatientSeeingDetailItem[] = [];
-  const rowRegex = /i:\d+;a:\d+:\{([\s\S]*?)\}/g;
-  const colRegex = /i:(\d+);s:\d+:"([\s\S]*?)";/g;
-
-  let rowMatch: RegExpExecArray | null;
-  while ((rowMatch = rowRegex.exec(serialized)) !== null) {
-    const cols: Record<number, string> = {};
-    let colMatch: RegExpExecArray | null;
-    colRegex.lastIndex = 0;
-    while ((colMatch = colRegex.exec(rowMatch[1])) !== null) {
-      cols[Number(colMatch[1])] = cleanHtmlText(colMatch[2]);
+/** Разбирает PHP serialize(); длины строк в нём заданы в байтах UTF-8. */
+function phpUnserialize(input: string): unknown {
+  let pos = 0;
+  const readUntil = (stop: string): string => {
+    const end = input.indexOf(stop, pos);
+    if (end < 0) throw new Error('Повреждённый протокол');
+    const part = input.slice(pos, end);
+    pos = end + stop.length;
+    return part;
+  };
+  const readBytes = (length: number): string => {
+    const start = pos;
+    let bytes = 0;
+    while (bytes < length && pos < input.length) {
+      const code = input.codePointAt(pos) ?? 0;
+      bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+      pos += code > 0xffff ? 2 : 1;
     }
-    const label = cols[0] ?? '';
-    const val5 = cols[5] ?? '';
-    const val2 = cols[2] ?? '';
-    const finalVal =
-      val5 && val5 !== '0' ? val5 : val2 && !val2.includes('|') ? val2 : '';
-    if (label && finalVal) {
-      rows.push({ label, value: finalVal });
+    return input.slice(start, pos);
+  };
+  const readValue = (): unknown => {
+    const type = input[pos];
+    pos += 2;
+    if (type === 'N') return null;
+    if (type === 'i' || type === 'd' || type === 'b') return Number(readUntil(';'));
+    if (type === 's') {
+      const value = readBytes(Number(readUntil(':"')));
+      pos += 2; // закрывающие ";
+      return value;
     }
-  }
-
-  if (rows.length === 0) {
-    const fallbackRegex = /s:\d+:"([\s\S]*?)";/g;
-    const seen = new Set<string>();
-    const skip = new Set(['0', 'select2', 'textarea', 'numbers', 'text', 'date']);
-    let match: RegExpExecArray | null;
-    while ((match = fallbackRegex.exec(serialized)) !== null) {
-      const val = cleanHtmlText(match[1]);
-      if (
-        val &&
-        !skip.has(val) &&
-        !/^\d+,\d+(,\d+)?$/.test(val) &&
-        !/^\d{10}$/.test(val) &&
-        !seen.has(val)
-      ) {
-        seen.add(val);
-        rows.push({ value: val });
+    if (type === 'a') {
+      const count = Number(readUntil(':{'));
+      const result: Record<string, unknown> = {};
+      for (let i = 0; i < count; i++) {
+        const key = String(readValue());
+        result[key] = readValue();
       }
+      pos += 1; // }
+      return result;
     }
-  }
-  return rows;
+    throw new Error('Неизвестный формат протокола');
+  };
+  return readValue();
 }
+
+/**
+ * Поля протокола: [0] — подпись, [1] — тип, [2] — шаблон, [5] — значение врача.
+ * Незаполненное поле пропускаем: текст шаблона нельзя выдавать за заключение.
+ */
+function parsePhpSerializedEntries(serialized: string): PatientSeeingDetailItem[] {
+  let rows: unknown;
+  try {
+    rows = phpUnserialize(serialized);
+  } catch {
+    return [{ value: 'Не удалось прочитать раздел протокола' }];
+  }
+  return Object.values((rows ?? {}) as Record<string, unknown>).flatMap((entry) => {
+    const row = (entry ?? {}) as Record<string, unknown>;
+    const raw = cleanHtmlText(String(row['5'] ?? ''));
+    const parts = raw.split('|').map((part) => part.trim()).filter(Boolean);
+    const value = row['1'] === 'mkb' ? parts[0] ?? '' : parts.join(', ');
+    if (!value || value === '0') return [];
+    return [{ label: cleanHtmlText(String(row['0'] ?? '')) || undefined, value }];
+  });
+}
+
+const NON_MEDICAL_POSITION = /^(администратор|оператор)/i;
 
 export const mydocApi = {
   async clearCache(): Promise<void> {
@@ -361,7 +459,7 @@ export const mydocApi = {
       async () => {
         const raw = await queuedRequest<unknown>('/branches');
         return extractArray(raw).map((r) => ({
-          id: Number(r.id ?? r.branch_id ?? 2),
+          id: Number(r.id),
           name: String(r.name ?? r.title ?? `Филиал #${r.id}`),
           address: r.address
             ? String(r.address)
@@ -375,94 +473,56 @@ export const mydocApi = {
     );
   },
 
-  async getPositionsMap(forceRefresh = false): Promise<Record<number, string>> {
-    return getCachedOrFetch(
-      'positions_map',
-      async () => {
-        try {
-          const raw = await queuedRequest<unknown>('/positions');
-          const map: Record<number, string> = {};
-          extractArray(raw).forEach((r) => {
-            const id = Number(r.id ?? 0);
-            const name = String(r.name ?? '').trim();
-            if (id > 0 && name) map[id] = name;
-          });
-          return map;
-        } catch {
-          return {};
-        }
-      },
-      forceRefresh
-    );
-  },
-
-  async getUserPositions(forceRefresh = false): Promise<UserPosition[]> {
-    return getCachedOrFetch(
-      'userpositions',
-      async () => {
-        const [raw, posMap] = await Promise.all([
-          queuedRequest<unknown>('/userpositions'),
-          mydocApi.getPositionsMap(forceRefresh),
-        ]);
-        return extractArray(raw).map((r) => {
-          const posId = Number(r.pos_id ?? 0);
-          return {
-            id: Number(r.id ?? 0),
-            user_id: Number(r.user_id ?? r.master_id ?? r.staff_id ?? 0),
-            branch_id: Number(r.branch_id ?? 2),
-            position_name:
-              posMap[posId] ??
-              (r.position_name
-                ? String(r.position_name)
-                : r.name
-                ? String(r.name)
-                : undefined),
-            specialty: r.specialty ? String(r.specialty) : undefined,
-          };
-        });
-      },
-      forceRefresh
-    );
-  },
-
+  /**
+   * Врачи клиник. /compilereviews отдаёт действующих сотрудников, которые ведут
+   * приём в конкретном филиале, вместе с должностью. /userpositions для этого не
+   * подходит: второй филиал в нём отсутствует, хотя врачи там принимают.
+   */
   async getUsers(forceRefresh = false): Promise<DoctorUser[]> {
     return getCachedOrFetch(
-      'users',
+      'doctors',
       async () => {
-        const rawUsers = await queuedRequest<unknown>('/users');
-        let positions: UserPosition[] = [];
-        try {
-          positions = await mydocApi.getUserPositions(forceRefresh);
-        } catch {
-          positions = [];
+        const branches = await mydocApi.getBranches(forceRefresh);
+        const doctors = new Map<number, DoctorUser>();
+        for (const branch of branches) {
+          const raw = await queuedRequest<unknown>(`/compilereviews?branch_id=${branch.id}`);
+          extractArray(raw).forEach((r) => {
+            const id = Number(r.id ?? 0);
+            const fullname = String(r.fullname ?? '').trim();
+            const position = String(r.position ?? '').trim();
+            if (!id || !fullname || NON_MEDICAL_POSITION.test(position)) return;
+            const known = doctors.get(id);
+            if (!known) {
+              doctors.set(id, {
+                id,
+                fullname,
+                position: position || undefined,
+                branch_ids: [branch.id],
+              });
+            } else if (!known.branch_ids.includes(branch.id)) {
+              known.branch_ids.push(branch.id);
+            }
+          });
         }
+        return Array.from(doctors.values()).sort((a, b) =>
+          a.fullname.localeCompare(b.fullname, 'ru')
+        );
+      },
+      forceRefresh
+    );
+  },
 
-        return extractArray(rawUsers).map((r) => {
-          const id = Number(r.id ?? r.user_id ?? 0);
-          const posRows = positions.filter((p) => p.user_id === id);
-          const branchIdsFromPos = posRows.map((p) => p.branch_id).filter((b) => b > 0);
-          const directBranch = r.branch_id ? [Number(r.branch_id)] : [];
-          const branch_ids = Array.from(new Set([...branchIdsFromPos, ...directBranch]));
-
-          return {
-            id,
-            fullname: String(
-              r.fullname || r.fio || r.name || `Врач #${id}`
-            ).trim(),
-            login: r.login
-              ? String(r.login)
-              : r.username
-              ? String(r.username)
-              : undefined,
-            position:
-              (r.position ? String(r.position) : undefined) ||
-              posRows[0]?.position_name ||
-              posRows[0]?.specialty ||
-              'Сотрудник клиники',
-            phone: r.phone ? String(r.phone) : undefined,
-            branch_ids: branch_ids.length > 0 ? branch_ids : [2],
-          };
+  /** Имена всех сотрудников, включая администраторов: они тоже ведут осмотры. */
+  async getStaffNames(forceRefresh = false): Promise<Record<number, string>> {
+    return getCachedOrFetch(
+      'staff_names',
+      async () => {
+        const names: Record<number, string> = {};
+        (await fetchAll('/users')).forEach((r) => {
+          const name = String(r.fullname ?? '').trim();
+          if (name) names[Number(r.id)] = name;
         });
+        return names;
       },
       forceRefresh
     );
@@ -496,342 +556,163 @@ export const mydocApi = {
     );
   },
 
-  async findPatientByPhone(phoneInput: string): Promise<Patient | null> {
-    const digits = normalizeDigits(phoneInput);
-    if (!digits) return null;
-    const tail10 = digits.slice(-10);
-
-    const raw = await queuedRequest<unknown>(
-      `/patients?phone=${encodeURIComponent(digits)}`
-    );
-    let list = extractArray(raw).map(mapPatient);
-
-    if (list.length === 0 && tail10.length === 10 && tail10 !== digits) {
-      const altRaw = await queuedRequest<unknown>(
-        `/patients?phone=${encodeURIComponent(tail10)}`
-      );
-      list = extractArray(altRaw).map(mapPatient);
-    }
-
-    if (list.length === 0) {
-      const fallbackRaw = await queuedRequest<unknown>('/patients?limit=50');
-      list = extractArray(fallbackRaw).map(mapPatient);
-    }
-
-    const exact = list.find((p) => {
-      const pDigits = normalizeDigits(p.phone);
-      return (
-        pDigits === digits ||
-        (tail10.length === 10 && pDigits.endsWith(tail10))
-      );
-    });
-
-    const found = exact ?? (list.length === 1 ? list[0] : null);
-    if (found) return found;
-    if (digits === '77777888888' || tail10 === '7777888888') {
-      return mydocApi.getPatientById(169123).catch(() => null);
-    }
-    return null;
+  /** Все карты с этим номером: в MyDoc один телефон бывает у нескольких пациентов. */
+  async findPatientsByPhone(phoneInput: string): Promise<Patient[]> {
+    const tail10 = normalizeDigits(phoneInput).slice(-10);
+    if (tail10.length !== 10) return [];
+    const rows = await fetchAll('/patients', { phone: tail10 });
+    return rows
+      .map(mapPatient)
+      .filter((p) => normalizeDigits(p.phone).slice(-10) === tail10);
   },
 
   async findPatientByIin(iinInput: string): Promise<Patient | null> {
     const iin = normalizeDigits(iinInput);
-    if (!iin) return null;
-
-    const raw = await queuedRequest<unknown>(
-      `/patients?iin=${encodeURIComponent(iin)}`
-    );
-    let list = extractArray(raw).map(mapPatient);
-
-    if (list.length === 0) {
-      const fallbackRaw = await queuedRequest<unknown>('/patients?limit=50');
-      list = extractArray(fallbackRaw).map(mapPatient);
-    }
-
-    const exact = list.find((p) => normalizeDigits(p.iin) === iin);
-    return exact ?? (list.length === 1 ? list[0] : null);
+    if (iin.length !== 12) return null;
+    const rows = await fetchAll('/patients', { iin });
+    return rows.map(mapPatient).find((p) => normalizeDigits(p.iin) === iin) ?? null;
   },
 
   async getPatientById(patientId: number): Promise<Patient | null> {
-    try {
-      const raw = await queuedRequest<unknown>(`/patients?id=${patientId}`);
-      const list = extractArray(raw).map(mapPatient);
-      const found = list.find((p) => p.id === patientId) ?? list[0];
-      if (found) return found.id ? found : { ...found, id: patientId };
-    } catch {
-      // Try direct path below
-    }
-    try {
-      const rawDirect = await queuedRequest<unknown>(`/patients/${patientId}`);
-      const list = extractArray(rawDirect).map(mapPatient);
-      const found = list.find((p) => p.id === patientId) ?? list[0];
-      if (found) return found.id ? found : { ...found, id: patientId };
-    } catch {
-      return null;
-    }
-    return null;
+    const raw = await queuedRequest<unknown>(`/patients?id=${patientId}`);
+    return extractArray(raw).map(mapPatient).find((p) => p.id === patientId) ?? null;
   },
 
-  async getPatientsList(limit = 50, forceRefresh = true): Promise<Patient[]> {
-    return getCachedOrFetch(
-      `patients_list_${limit}`,
-      async () => {
-        const raw = await queuedRequest<unknown>(`/patients?limit=${limit}`);
-        return extractArray(raw).map(mapPatient);
-      },
-      forceRefresh
-    );
+  async getPatientsList(): Promise<Patient[]> {
+    return (await fetchAll('/patients')).map(mapPatient);
+  },
+
+  /**
+   * Картотека филиала: пациенты, зарегистрированные в филиале, и те, кто был в нём
+   * на приёме. Карта у подписчика общая, поэтому во втором филиале пациенты
+   * находятся только через журнал.
+   */
+  async getBranchPatients(branchId: number): Promise<BranchPatient[]> {
+    const [patients, journal] = await Promise.all([
+      mydocApi.getPatientsList(),
+      fetchAll('/journal', { branch_id: branchId, rec_status: 1 }),
+    ]);
+    const visits = new Map<number, { count: number; last: string }>();
+    const today = formatAlmatyDate();
+    journal.forEach((r) => {
+      const pid = Number(r.patient_id ?? 0);
+      if (!pid) return;
+      const day = formatUnixDayToAlmaty(Number(r.day ?? 0));
+      const entry = visits.get(pid) ?? { count: 0, last: '' };
+      entry.count += 1;
+      if (day <= today && day > entry.last) entry.last = day;
+      visits.set(pid, entry);
+    });
+    return patients
+      .filter((p) => p.branch_id === branchId || visits.has(p.id))
+      .map((p) => ({
+        ...p,
+        visits_count: visits.get(p.id)?.count ?? 0,
+        last_visit: visits.get(p.id)?.last || undefined,
+      }))
+      .sort(
+        (a, b) =>
+          (b.last_visit ?? '').localeCompare(a.last_visit ?? '') ||
+          a.fio.localeCompare(b.fio, 'ru')
+      );
   },
 
   async getJournal(params: {
-    branch_id: number;
+    branch_id?: number;
     patient_id?: number;
     master_id?: number;
     day?: string;
-    forceRefresh?: boolean;
   }): Promise<AppointmentJournalItem[]> {
-    const query = new URLSearchParams();
-    query.set('branch_id', String(params.branch_id));
-    if (params.patient_id !== undefined) query.set('patient_id', String(params.patient_id));
-    if (params.master_id !== undefined) query.set('master_id', String(params.master_id));
-    if (params.day) query.set('day', params.day);
-
-    const raw = await queuedRequest<unknown>(`/journal?${query.toString()}`);
-    const force = Boolean(params.forceRefresh);
-
-    const [initialUsers, initialServices, patientsList] = await Promise.all([
-      mydocApi.getUsers(force).catch(() => [] as DoctorUser[]),
-      mydocApi.getBookingServices(params.branch_id, force).catch(() => [] as BookingService[]),
+    const [rawItems, staffNames, services, patients] = await Promise.all([
+      fetchAll('/journal', params),
+      mydocApi.getStaffNames().catch((): Record<number, string> => ({})),
+      mydocApi.getServicesCatalog().catch(() => [] as BookingService[]),
       params.master_id !== undefined
-        ? mydocApi.getPatientsList(50, force).catch(() => [] as Patient[])
+        ? mydocApi.getPatientsList().catch(() => [] as Patient[])
         : Promise.resolve([] as Patient[]),
     ]);
-
-    let usersMap = new Map(initialUsers.map((u) => [u.id, u]));
-    let servicesMap = new Map(initialServices.map((s) => [s.id, s]));
-    const patientsMap = new Map(patientsList.map((p) => [p.id, p]));
-    const rawItems = extractArray(raw);
-
-    if (!force && rawItems.length > 0) {
-      const missingUser = rawItems.some((r) => {
-        const mid = Number(r.master_id ?? r.staff_id ?? 0);
-        return mid > 0 && !usersMap.has(mid);
-      });
-      if (missingUser) {
-        const refreshed = await mydocApi.getUsers(true).catch(() => initialUsers);
-        usersMap = new Map(refreshed.map((u) => [u.id, u]));
-      }
-      const missingSrv = rawItems.some((r) => {
-        const sid = Number(r.service_id ?? 0);
-        return sid > 0 && !servicesMap.has(sid);
-      });
-      if (missingSrv) {
-        const refreshedSrv = await mydocApi
-          .getBookingServices(params.branch_id, true)
-          .catch(() => initialServices);
-        servicesMap = new Map(refreshedSrv.map((s) => [s.id, s]));
-      }
-    }
-
-    if (params.master_id !== undefined) {
-      const missingIds = Array.from(
-        new Set(
-          rawItems
-            .map((r) => Number(r.patient_id ?? r.cl_id ?? 0))
-            .filter((pid) => pid > 0 && !patientsMap.has(pid))
-        )
-      ).slice(0, 5);
-
-      for (const pid of missingIds) {
-        try {
-          const found = await mydocApi.getPatientById(pid);
-          if (found) patientsMap.set(pid, found);
-        } catch {
-          // Ignore single patient lookup failure
-        }
-      }
-    }
+    const servicesMap = new Map(services.map((s) => [s.id, s]));
+    const patientsMap = new Map(patients.map((p) => [p.id, p]));
 
     return rawItems.map((r) => {
-      const dayRaw = r.day ?? r.date;
-      const dayStr =
-        typeof dayRaw === 'number'
-          ? formatUnixDayToAlmaty(dayRaw)
-          : /^\d{9,}$/.test(String(dayRaw ?? ''))
-          ? formatUnixDayToAlmaty(Number(dayRaw))
-          : String(dayRaw ?? '').slice(0, 10);
-
-      const timeRaw = r.timefrom ?? r.time_from ?? r.start_time ?? r.time;
-      const timeStr =
-        typeof timeRaw === 'number'
-          ? formatSecondsOfDay(timeRaw)
-          : /^\d+$/.test(String(timeRaw ?? ''))
-          ? formatSecondsOfDay(Number(timeRaw))
-          : String(timeRaw ?? '');
-
-      const detailsArr = Array.isArray(r.details)
-        ? (r.details as Record<string, unknown>[])
-        : [];
-      const detailServiceIds = detailsArr
+      const details = (
+        Array.isArray(r.details) ? (r.details as Record<string, unknown>[]) : []
+      ).filter((d) => Number(d.detail_status ?? 1) === 1);
+      const serviceIds = details
         .map((d) => Number(d.service_id ?? 0))
         .filter((id) => id > 0);
-      const firstServiceId = r.service_id
-        ? Number(r.service_id)
-        : detailServiceIds[0];
-
-      const masterId = r.master_id
-        ? Number(r.master_id)
-        : r.staff_id
-        ? Number(r.staff_id)
-        : undefined;
-      const patientId = r.patient_id
-        ? Number(r.patient_id)
-        : r.cl_id
-        ? Number(r.cl_id)
-        : undefined;
-
-      const resolvedServiceNames = Array.from(
-        new Set(detailServiceIds.map((id) => servicesMap.get(id)?.name).filter(Boolean))
-      ).join(', ');
+      const serviceNames = serviceIds.map(
+        (id) => servicesMap.get(id)?.name ?? `Услуга #${id}`
+      );
+      const masterId = Number(r.master_id ?? 0) || undefined;
+      const patientId = Number(r.patient_id ?? 0) || undefined;
+      const patient = patientId ? patientsMap.get(patientId) : undefined;
+      const comment = String(r.comment ?? '').trim();
 
       return {
         id: Number(r.id ?? 0),
-        branch_id: Number(r.branch_id ?? params.branch_id),
+        branch_id: Number(r.branch_id ?? params.branch_id ?? 0),
         patient_id: patientId,
-        cl_id: r.cl_id ? Number(r.cl_id) : undefined,
-        patient_name:
-          (r.patient_name
-            ? String(r.patient_name)
-            : r.client_name
-            ? String(r.client_name)
-            : r.cl_name
-            ? String(r.cl_name)
-            : undefined) ?? (patientId ? patientsMap.get(patientId)?.fio : undefined),
-        patient_phone: r.patient_phone ? String(r.patient_phone) : undefined,
+        patient_name: patient?.fio,
+        patient_phone: patient?.phone,
         master_id: masterId,
-        doctor_name:
-          (r.doctor_name
-            ? String(r.doctor_name)
-            : r.master_name
-            ? String(r.master_name)
-            : r.staff_name
-            ? String(r.staff_name)
-            : undefined) ?? (masterId ? usersMap.get(masterId)?.fullname : undefined),
-        service_id: firstServiceId,
-        service_name:
-          (r.service_name
-            ? String(r.service_name)
-            : r.service
-            ? String(r.service)
-            : undefined) ||
-          resolvedServiceNames ||
-          (firstServiceId ? servicesMap.get(firstServiceId)?.name : undefined),
-        day: dayStr,
-        time_from: timeStr,
-        time_to: r.time_to ? String(r.time_to) : undefined,
+        doctor_name: masterId ? staffNames[masterId] : undefined,
+        service_ids: serviceIds,
+        service_name: Array.from(new Set(serviceNames)).join(', ') || undefined,
+        day: formatUnixDayToAlmaty(Number(r.day ?? 0)),
+        time_from: formatSecondsOfDay(Number(r.timefrom ?? 0)),
+        time_to: r.timeto ? formatSecondsOfDay(Number(r.timeto)) : undefined,
         status: Number(r.status ?? 1),
-        comment: r.comment ? String(r.comment) : undefined,
-        price: r.price !== undefined ? Number(r.price) : undefined,
+        is_cancelled: Number(r.rec_status ?? 1) === 0,
+        // «Api» — служебная отметка, которую MyDoc ставит записям из приложения.
+        comment: comment && comment !== 'Api' ? comment : undefined,
+        price: details.length
+          ? details.reduce((sum, d) => sum + Number(d.cost ?? 0), 0)
+          : undefined,
       };
     });
   },
 
-  async getServicesCatalog(branchId: number, forceRefresh = false): Promise<BookingService[]> {
+  /** Полный справочник услуг всех доступных филиалов. */
+  async getServicesCatalog(forceRefresh = false): Promise<BookingService[]> {
     return getCachedOrFetch(
-      `services_catalog_${branchId}`,
-      async () => {
-        try {
-          const raw = await queuedRequest<unknown>('/services');
-          return extractArray(raw)
-            .filter((r) => {
-              const bid = r.branch_id !== undefined && r.branch_id !== null ? Number(r.branch_id) : 0;
-              return bid === 0 || bid === branchId;
-            })
-            .map((r) => ({
-              id: Number(r.id ?? r.service_id ?? 0),
-              name: String(r.name ?? r.title ?? `Услуга #${r.id}`),
-              category_name: r.category_name
-                ? String(r.category_name)
-                : r.category
-                ? String(r.category)
-                : 'Медицинские услуги',
-              price:
-                r.cost !== undefined
-                  ? Number(r.cost)
-                  : r.price !== undefined
-                  ? Number(r.price)
-                  : undefined,
-              duration: parseServiceDurationMinutes(r),
-              branch_id: r.branch_id ? Number(r.branch_id) : branchId,
-            }));
-        } catch {
-          return [];
-        }
-      },
+      'services_catalog',
+      async () =>
+        (await fetchAll('/services')).map((r) => ({
+          id: Number(r.id ?? 0),
+          name: cleanHtmlText(String(r.name ?? `Услуга #${r.id}`)),
+          price: r.cost !== undefined ? Number(r.cost) : undefined,
+          duration: parseServiceDurationMinutes(r),
+          branch_id: r.branch_id ? Number(r.branch_id) : undefined,
+        })),
       forceRefresh
     );
   },
 
-  async getBookingServices(branchId: number, forceRefresh = false): Promise<BookingService[]> {
-    return getCachedOrFetch(
-      `bookingservices_${branchId}`,
-      async () => {
-        const [raw, catalog] = await Promise.all([
-          queuedRequest<unknown>(`/bookingservices?branch_id=${branchId}`),
-          mydocApi.getServicesCatalog(branchId, forceRefresh),
-        ]);
-        const catalogMap = new Map(catalog.map((s) => [s.id, s]));
-        const node = unwrapDataNode(raw);
-        const categoriesMap = new Map<number, string>();
-        let servicesArr: Record<string, unknown>[] = [];
-
-        if (node && typeof node === 'object' && !Array.isArray(node)) {
-          const obj = node as Record<string, unknown>;
-          if (Array.isArray(obj.categories)) {
-            (obj.categories as Record<string, unknown>[]).forEach((c) => {
-              categoriesMap.set(Number(c.id), String(c.name ?? 'Услуги'));
-            });
-          }
-          if (Array.isArray(obj.services)) {
-            servicesArr = obj.services as Record<string, unknown>[];
-          }
-        } else if (Array.isArray(node)) {
-          servicesArr = node as Record<string, unknown>[];
-        }
-
-        if (servicesArr.length === 0 && catalog.length > 0) {
-          return catalog;
-        }
-
-        return servicesArr.map((r) => {
-          const id = Number(r.id ?? r.service_id ?? 0);
-          const catId = Number(r.cat_id ?? r.category_id ?? 0);
-          const fromCatalog = catalogMap.get(id);
-          const durMin = fromCatalog?.duration ?? parseServiceDurationMinutes(r);
-          return {
-            id,
-            name: String(r.name ?? r.title ?? fromCatalog?.name ?? `Услуга #${id}`),
-            category_id: catId || undefined,
-            category_name:
-              categoriesMap.get(catId) ??
-              (r.category_name
-                ? String(r.category_name)
-                : r.category
-                ? String(r.category)
-                : fromCatalog?.category_name ?? 'Медицинские услуги'),
-            price:
-              r.cost !== undefined
-                ? Number(r.cost)
-                : r.price !== undefined
-                ? Number(r.price)
-                : fromCatalog?.price,
-            duration: durMin,
-            branch_id: r.branch_id ? Number(r.branch_id) : branchId,
-          };
-        });
-      },
-      forceRefresh
+  /** Услуги, на которые сейчас есть свободные окна. Не кэшируется. */
+  async getBookingServices(branchId: number): Promise<BookingService[]> {
+    const raw = await queuedRequest<unknown>(`/bookingservices?branch_id=${branchId}`);
+    const node = (unwrapDataNode(raw) ?? {}) as Record<string, unknown>;
+    const categories = new Map(
+      (Array.isArray(node.categories) ? (node.categories as Record<string, unknown>[]) : []).map(
+        (c) => [Number(c.id), String(c.name ?? '')]
+      )
     );
+    const services = Array.isArray(node.services)
+      ? (node.services as Record<string, unknown>[])
+      : [];
+    return services.map((r) => ({
+      id: Number(r.id ?? 0),
+      name: String(r.name ?? `Услуга #${r.id}`),
+      category_id: Number(r.cat_id ?? 0) || undefined,
+      category_name: categories.get(Number(r.cat_id ?? 0)) || undefined,
+      price: r.cost !== undefined ? Number(r.cost) : undefined,
+      min_price: r.minCost !== undefined ? Number(r.minCost) : undefined,
+      max_price: r.maxCost !== undefined ? Number(r.maxCost) : undefined,
+      duration: parseServiceDurationMinutes(r),
+      branch_id: branchId,
+      first_date: r.first_date ? String(r.first_date) : undefined,
+    }));
   },
 
   async getBookingStaff(branchId: number, serviceId: number): Promise<BookingStaffMember[]> {
@@ -841,25 +722,26 @@ export const mydocApi = {
     return extractArray(raw).map((r) => ({
       id: Number(r.id ?? r.staff_id ?? r.master_id ?? 0),
       fullname: String(r.fullname ?? r.name ?? r.fio ?? `Врач #${r.id}`),
-      specialty: r.position
-        ? String(r.position)
-        : r.specialty
-        ? String(r.specialty)
-        : 'Специалист клиники',
-      branch_id: r.branch_id ? Number(r.branch_id) : branchId,
+      specialty: r.position ? String(r.position) : undefined,
+      branch_id: branchId,
+      price: r.cost === null || r.cost === undefined ? undefined : Number(r.cost),
+      duration: parseServiceDurationMinutes(r),
     }));
   },
 
   async getBookingAvailabilityWithDates(
     branchId: number,
-    serviceId: number,
+    serviceIds: number | number[],
     staffId: number,
     datetime: string,
     serviceDurationMinutes?: number
   ): Promise<BookingAvailabilityResult> {
     const cleanDay = datetime.trim().slice(0, 10);
+    const ids = Array.isArray(serviceIds) ? serviceIds.join(',') : String(serviceIds);
+    const nowHHMM = formatAlmatyDateTime().slice(11, 16);
+    const isToday = cleanDay === formatAlmatyDate();
     const raw = await queuedRequest<unknown>(
-      `/bookingavailability?branch_id=${branchId}&service_ids=${serviceId}&staff_id=${staffId}&datetime=${encodeURIComponent(
+      `/bookingavailability?branch_id=${branchId}&service_ids=${ids}&staff_id=${staffId}&datetime=${encodeURIComponent(
         cleanDay
       )}`
     );
@@ -868,6 +750,7 @@ export const mydocApi = {
     const seen = new Set<string>();
     const addSlot = (rawTime: string) => {
       const hhmm = formatShortTime(rawTime);
+      if (isToday && hhmm <= nowHHMM) return;
       if (/^\d{2}:\d{2}$/.test(hhmm) && !seen.has(hhmm)) {
         seen.add(hhmm);
         result.push({ time_from: hhmm, available: true });
@@ -881,7 +764,7 @@ export const mydocApi = {
         serviceDurationMinutes && serviceDurationMinutes > 0
           ? serviceDurationMinutes * 60
           : 0;
-      const stepSeconds = Math.max(300, serviceStepSec || apiMin || 1800);
+      const stepSeconds = Math.max(300, serviceStepSec, apiMin) || 1800;
       const slotsArr = Array.isArray(obj.slots) ? obj.slots : [];
       for (const item of slotsArr) {
         if (typeof item === 'string') {
@@ -937,28 +820,16 @@ export const mydocApi = {
     return { slots: [], available_dates: [] };
   },
 
-  async getBookingAvailability(
-    branchId: number,
-    serviceId: number,
-    staffId: number,
-    datetime: string,
-    serviceDurationMinutes?: number
-  ): Promise<BookingSlot[]> {
-    const res = await mydocApi.getBookingAvailabilityWithDates(
-      branchId,
-      serviceId,
-      staffId,
-      datetime,
-      serviceDurationMinutes
-    );
-    return res.slots;
-  },
-
   async createAppointment(payload: CreateAppointmentPayload): Promise<unknown> {
     const [countries, sources] = await Promise.all([
-      mydocApi.getCountries().catch(() => [{ id: 1, name: 'Казахстан' }]),
-      mydocApi.getPatientSources().catch(() => [{ id: 53, name: 'API' }]),
+      mydocApi.getCountries(),
+      mydocApi.getPatientSources(),
     ]);
+    const country = countries.find((c) => c.name === 'Казахстан') ?? countries[0];
+    const source = sources.find((s) => /интернет/i.test(s.name)) ?? sources[0];
+    if (!country || !source) {
+      throw new Error('Не удалось загрузить справочники MyDoc. Повторите попытку.');
+    }
 
     const timeFrom = formatShortTime(payload.time_from);
     if (!/^\d{2}:\d{2}$/.test(timeFrom)) {
@@ -967,9 +838,10 @@ export const mydocApi = {
 
     const body = {
       ...payload,
+      service_ids: String(payload.service_ids),
       day: payload.day.trim().slice(0, 10),
-      country_id: countries[0]?.id ?? payload.country_id ?? 1,
-      source: sources[0]?.id ?? payload.source ?? 53,
+      country_id: country.id,
+      source: source.id,
       time_from: timeFrom,
     };
 
@@ -981,7 +853,7 @@ export const mydocApi = {
 
   async rescheduleAppointment(
     appointmentId: number,
-    payload: { branch_id: number; day: string; time_from: string }
+    payload: { master_id: number; service_ids: number[]; day: string; time_from: string }
   ): Promise<unknown> {
     const timeFrom = formatShortTime(payload.time_from);
     if (!/^\d{2}:\d{2}$/.test(timeFrom)) {
@@ -990,7 +862,8 @@ export const mydocApi = {
     return queuedRequest<unknown>(`/appointments/${appointmentId}`, {
       method: 'PATCH',
       body: {
-        branch_id: payload.branch_id,
+        master_id: payload.master_id,
+        service_ids: payload.service_ids.join(','),
         day: payload.day.trim().slice(0, 10),
         time_from: timeFrom,
       },
@@ -1011,33 +884,15 @@ export const mydocApi = {
     });
   },
 
-  async getPatientSeeing(
-    patientId: number,
-    branchId?: number,
-    forceRefresh = false
-  ): Promise<PatientSeeingRecord[]> {
-    const query = new URLSearchParams({ patient_id: String(patientId) });
-    if (branchId !== undefined) query.set('branch_id', String(branchId));
-
-    let raw: unknown;
-    try {
-      raw = await queuedRequest<unknown>(`/patientseeing?${query.toString()}`);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message.toLowerCase() : '';
-      if (msg.includes('404') || msg.includes('не найден')) {
-        raw = await queuedRequest<unknown>(`/patient-seeing?${query.toString()}`);
-      } else {
-        throw e;
-      }
-    }
-
-    const items = extractArray(raw);
-    let usersList = await mydocApi.getUsers(forceRefresh).catch(() => [] as DoctorUser[]);
-    let usersMap = new Map(usersList.map((u) => [u.id, u]));
-    if (!forceRefresh && items.some((r) => Number(r.user_id ?? 0) > 0 && !usersMap.has(Number(r.user_id)))) {
-      usersList = await mydocApi.getUsers(true).catch(() => usersList);
-      usersMap = new Map(usersList.map((u) => [u.id, u]));
-    }
+  async getPatientSeeing(patientId: number, branchId?: number): Promise<PatientSeeingRecord[]> {
+    // В документации путь /patient-seeing, но сервер отвечает только на /patientseeing.
+    const [rows, staffNames] = await Promise.all([
+      fetchAll('/patientseeing', { patient_id: patientId, branch_id: branchId }),
+      mydocApi.getStaffNames().catch((): Record<number, string> => ({})),
+    ]);
+    const items = rows
+      .filter((r) => Number(r.status ?? 1) !== 0)
+      .sort((a, b) => Number(b.create_date ?? 0) - Number(a.create_date ?? 0));
 
     return items.map((r, idx) => {
       const rawDetails = Array.isArray(r.details) ? (r.details as Record<string, unknown>[]) : [];
@@ -1060,11 +915,10 @@ export const mydocApi = {
       });
 
       const createTs = Number(r.create_date ?? 0);
-      const createdAt = String(
-        r.last_update_time ??
-          r.created_at ??
-          (createTs > 0 ? formatUnixDayToAlmaty(createTs) : r.date ?? r.day ?? '')
-      );
+      const createdAt =
+        createTs > 0
+          ? formatAlmatyDateTime(new Date(createTs * 1000)).slice(0, 16)
+          : String(r.last_update_time ?? '');
       const userId = Number(r.user_id ?? 0);
 
       return {
@@ -1076,67 +930,56 @@ export const mydocApi = {
             ? String(r.doctor_name)
             : r.master_name
             ? String(r.master_name)
-            : undefined) ?? (userId ? usersMap.get(userId)?.fullname : undefined),
+            : undefined) ?? (userId ? staffNames[userId] : undefined),
         service_name: r.service_name
           ? String(r.service_name)
           : details[0]?.group_name ?? 'Осмотр врача',
         created_at: createdAt,
-        details: details.filter((g) => g.data.length > 0 || g.group_name.length > 0),
+        details: details.filter((g) => g.data.length > 0),
       };
     });
   },
 
-  async getJournalPayments(
-    clientId: number,
-    branchId: number,
-    forceRefresh = false
-  ): Promise<JournalPayment[]> {
-    const [raw, usersList] = await Promise.all([
-      queuedRequest<unknown>(`/journalpayments?client_id=${clientId}&branch_id=${branchId}`),
-      mydocApi.getUsers(forceRefresh).catch(() => [] as DoctorUser[]),
+  async getJournalPayments(clientId: number, branchId: number): Promise<JournalPayment[]> {
+    const [rows, staffNames] = await Promise.all([
+      fetchAll('/journalpayments', { client_id: clientId, branch_id: branchId, status: 1 }),
+      mydocApi.getStaffNames().catch((): Record<number, string> => ({})),
     ]);
-    const usersMap = new Map(usersList.map((u) => [u.id, u]));
 
-    return extractArray(raw).map((r) => {
-      const dateTs = Number(r.date ?? 0);
-      const opType = String(r.operation_type ?? '');
-      const typeLabel =
-        opType === 'income'
-          ? 'Оплата'
-          : opType === 'outcome'
-          ? 'Возврат'
-          : String(r.payment_type ?? r.type ?? 'Оплата услуги');
-      const masterId = Number(r.master_id ?? 0);
-      const doctorComment = masterId && usersMap.get(masterId)
-        ? `Врач: ${usersMap.get(masterId)!.fullname}`
-        : undefined;
-
-      return {
-        id: Number(r.id ?? 0),
-        client_id: Number(r.client_id ?? clientId),
-        branch_id: Number(r.branch_id ?? branchId),
-        amount: Number(r.money ?? r.amount ?? r.sum ?? r.total ?? 0),
-        payment_type: typeLabel,
-        created_at: String(
-          r.last_update_time ??
-            r.created_at ??
-            (dateTs > 0 ? formatUnixDayToAlmaty(dateTs) : '')
-        ),
-        comment: r.comment ? String(r.comment) : doctorComment,
-      };
-    });
+    return rows
+      .sort((a, b) => Number(b.date_added ?? 0) - Number(a.date_added ?? 0))
+      .map((r) => {
+        const opType = String(r.operation_type ?? '');
+        const doctor = staffNames[Number(r.master_id ?? 0)];
+        const comment = String(r.comment ?? '').trim();
+        return {
+          id: Number(r.id ?? 0),
+          client_id: Number(r.client_id ?? clientId),
+          branch_id: Number(r.branch_id ?? branchId),
+          amount: Number(r.money ?? 0),
+          is_income: opType === 'income',
+          payment_type:
+            opType === 'income' ? 'Оплата' : opType === 'refund' ? 'Возврат' : 'Расход',
+          created_at: formatUnixDayToAlmaty(Number(r.date ?? r.date_added ?? 0)),
+          comment: comment || (doctor ? `Врач: ${doctor}` : undefined),
+        };
+      });
   },
 
-  async getPaymentChecks(patientId: number): Promise<PaymentCheck[]> {
-    const raw = await queuedRequest<unknown>(`/paymentchecks?patient_id=${patientId}`);
-    return extractArray(raw).map((r) => ({
+  async getPaymentChecks(patientId: number, branchId: number): Promise<PaymentCheck[]> {
+    const rows = await fetchAll('/paymentchecks', {
+      patient_id: patientId,
+      branch_id: branchId,
+      status: 1,
+    });
+    return rows.map((r) => ({
       id: Number(r.id ?? 0),
       patient_id: Number(r.patient_id ?? patientId),
       branch_id: r.branch_id ? Number(r.branch_id) : undefined,
-      amount: Number(r.money ?? r.amount ?? r.sum ?? 0),
-      url: r.url ? String(r.url) : r.check_url ? String(r.check_url) : undefined,
-      fiscal_number: r.fiscal_number ? String(r.fiscal_number) : undefined,
-      created_at: String(r.created_at ?? r.date ?? ''),
+      amount: Number(r.money ?? 0),
+      url: r.url ? String(r.url) : undefined,
+      fiscal_number: r.number ? String(r.number) : undefined,
+      created_at: formatUnixDayToAlmaty(Number(r.time ?? 0)),
     }));
   },
 };

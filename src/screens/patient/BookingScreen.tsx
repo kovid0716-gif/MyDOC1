@@ -32,7 +32,9 @@ import {
 import {
   formatKzt,
   formatShortTime,
+  formatDateRu,
   getUpcomingAlmatyDays,
+  toDayChip,
 } from '../../utils/almatyDate';
 
 interface BookingScreenProps {
@@ -72,8 +74,7 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
   const [slots, setSlots] = useState<BookingSlot[]>([]);
   const [selectedSlot, setSelectedSlot] = useState<BookingSlot | null>(null);
 
-  // Step 4: Comment & submit
-  const [comment, setComment] = useState('');
+  // Step 4: submit
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -87,16 +88,15 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
     setSelectedSlot(null);
     setAvailableDates([]);
     setSlots([]);
-    setComment('');
     setError(null);
     void loadServices();
   }, [selectedBranchId]);
 
-  const loadServices = async (forceRefresh = false) => {
+  const loadServices = async () => {
     setLoading(true);
     setError(null);
     try {
-      const list = await mydocApi.getBookingServices(selectedBranchId, forceRefresh);
+      const list = await mydocApi.getBookingServices(selectedBranchId);
       setServices(list);
     } catch (e) {
       setError(
@@ -188,7 +188,7 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
       member.id,
       selectedDay,
       true,
-      selectedService.duration
+      member.duration ?? selectedService.duration
     );
   };
 
@@ -200,7 +200,7 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
         selectedStaff.id,
         day,
         false,
-        selectedService.duration
+        selectedStaff.duration ?? selectedService.duration
       );
     }
   };
@@ -217,12 +217,11 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
         day: selectedDay,
         time_from: selectedSlot.time_from,
         cl_id: patient.id,
-        comment: comment.trim() || undefined,
       });
 
       Alert.alert(
         'Запись создана',
-        `Вы записаны на ${selectedDay} в ${formatShortTime(
+        `Вы записаны на ${formatDateRu(selectedDay)} в ${formatShortTime(
           selectedSlot.time_from
         )}.`,
         [{ text: 'К записям', onPress: onBookedSuccess }]
@@ -235,6 +234,9 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
       setSubmitting(false);
     }
   };
+
+  // У врачей бывает персональная цена; она важнее базовой цены услуги.
+  const selectedPrice = selectedStaff?.price ?? selectedService?.price;
 
   const filteredServices = services.filter((s) => {
     const q = serviceQuery.trim().toLowerCase();
@@ -296,7 +298,7 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
               <Text style={commonStyles.sectionTitle}>1. Выберите услугу</Text>
               <TouchableOpacity
                 style={styles.refreshPill}
-                onPress={() => void loadServices(true)}
+                onPress={() => void loadServices()}
               >
                 <RefreshCw size={14} color={COLORS.primaryDark} />
                 <Text style={styles.refreshPillText}>Обновить</Text>
@@ -335,7 +337,7 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
                 >
                   <View style={{ flex: 1, gap: 4 }}>
                     <Text style={styles.categoryBadge}>
-                      {srv.category_name ?? 'Медицинская услуга'}
+                      {srv.category_name ?? 'Без категории'}
                     </Text>
                     <Text style={styles.itemTitle}>{srv.name}</Text>
                     {srv.duration ? (
@@ -345,7 +347,13 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
                     ) : null}
                   </View>
                   {srv.price !== undefined ? (
-                    <Text style={styles.priceText}>{formatKzt(srv.price)}</Text>
+                    <Text style={styles.priceText}>
+                      {srv.min_price !== undefined &&
+                      srv.max_price !== undefined &&
+                      srv.min_price < srv.max_price
+                        ? `от ${formatKzt(srv.min_price)}`
+                        : formatKzt(srv.price)}
+                    </Text>
                   ) : null}
                 </TouchableOpacity>
               ))
@@ -398,9 +406,12 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
                   <View style={{ flex: 1 }}>
                     <Text style={styles.itemTitle}>{doc.fullname}</Text>
                     <Text style={commonStyles.mutedText}>
-                      {doc.specialty ?? 'Врач-специалист'}
+                      {doc.specialty ?? 'Должность не указана'}
                     </Text>
                   </View>
+                  {doc.price !== undefined ? (
+                    <Text style={styles.priceText}>{formatKzt(doc.price)}</Text>
+                  ) : null}
                 </TouchableOpacity>
               ))
             )}
@@ -423,7 +434,7 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
                       selectedStaff.id,
                       selectedDay,
                       false,
-                      selectedService.duration
+                      selectedStaff.duration ?? selectedService.duration
                     )
                   }
                 >
@@ -442,9 +453,9 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
               contentContainerStyle={styles.daysRow}
             >
               {(availableDates.length > 0
-                ? Array.from(new Set([selectedDay, ...availableDates.slice(0, 14)])).map((dateStr) => {
+                ? Array.from(new Set([selectedDay, ...availableDates.slice(0, 14)])).sort().map((dateStr) => {
                     const matched = days.find((d) => d.date === dateStr);
-                    return matched ?? { date: dateStr, weekday: 'Доступно', label: dateStr };
+                    return matched ?? toDayChip(dateStr);
                   })
                 : days
               ).map((d) => {
@@ -541,30 +552,17 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
               <View style={styles.summaryRow}>
                 <Text style={styles.summaryLabel}>Дата и время</Text>
                 <Text style={[styles.summaryValue, { color: COLORS.primaryDark }]}>
-                  {selectedDay} • {formatShortTime(selectedSlot?.time_from)}
+                  {formatDateRu(selectedDay)} • {formatShortTime(selectedSlot?.time_from)}
                 </Text>
               </View>
-              {selectedService?.price !== undefined ? (
+              {selectedPrice !== undefined ? (
                 <View style={styles.summaryRow}>
                   <Text style={styles.summaryLabel}>Стоимость</Text>
                   <Text style={styles.summaryValue}>
-                    {formatKzt(selectedService.price)}
+                    {formatKzt(selectedPrice)}
                   </Text>
                 </View>
               ) : null}
-            </View>
-
-            <View style={{ gap: 6 }}>
-              <Text style={styles.inputLabel}>Комментарий для клиники</Text>
-              <TextInput
-                style={[commonStyles.input, { minHeight: 84, paddingTop: 12 }]}
-                value={comment}
-                onChangeText={setComment}
-                placeholder="Жалобы или пожелания (необязательно)"
-                placeholderTextColor={COLORS.textMuted}
-                multiline
-                textAlignVertical="top"
-              />
             </View>
 
             <TouchableOpacity

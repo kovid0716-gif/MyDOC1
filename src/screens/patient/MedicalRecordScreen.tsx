@@ -31,7 +31,7 @@ import {
   PatientSeeingRecord,
   PaymentCheck,
 } from '../../types/mydoc';
-import { formatKzt } from '../../utils/almatyDate';
+import { formatDateRu, formatDateTimeRu, formatKzt } from '../../utils/almatyDate';
 
 interface MedicalRecordScreenProps {
   patient: Patient;
@@ -64,10 +64,10 @@ export const MedicalRecordScreen: React.FC<MedicalRecordScreenProps> = ({
 
       try {
         const [seeingRes, localRes, payRes, checkRes] = await Promise.allSettled([
-          mydocApi.getPatientSeeing(patient.id, selectedBranchId, isRefresh),
+          mydocApi.getPatientSeeing(patient.id, selectedBranchId),
           localStore.getLocalProtocols(patient.id),
-          mydocApi.getJournalPayments(patient.id, selectedBranchId, isRefresh),
-          mydocApi.getPaymentChecks(patient.id),
+          mydocApi.getJournalPayments(patient.id, selectedBranchId),
+          mydocApi.getPaymentChecks(patient.id, selectedBranchId),
         ]);
 
         const remoteExams = seeingRes.status === 'fulfilled' ? seeingRes.value : [];
@@ -117,12 +117,15 @@ export const MedicalRecordScreen: React.FC<MedicalRecordScreenProps> = ({
     }
   };
 
-  const totalPaid = payments.reduce((sum, p) => sum + (p.amount || 0), 0);
+  const totalPaid = payments.reduce(
+    (sum, p) => sum + (p.is_income ? p.amount : -p.amount),
+    0
+  );
   const uziRecords = exams.filter((rec) => {
     const text = `${rec.service_name ?? ''} ${rec.details
       .map((g) => g.group_name)
       .join(' ')}`.toLowerCase();
-    return text.includes('уз') || text.includes('ультразвук');
+    return /(^|[^а-яё])узи([^а-яё]|$)/.test(text) || text.includes('ультразвук');
   });
 
   return (
@@ -173,7 +176,7 @@ export const MedicalRecordScreen: React.FC<MedicalRecordScreenProps> = ({
         }
       >
         <View style={styles.refreshRow}>
-          <Text style={commonStyles.mutedText}>Данные с MyDoc API</Text>
+          <Text style={commonStyles.mutedText}>Данные из MyDoc</Text>
           <TouchableOpacity
             style={styles.refreshBtn}
             onPress={() => void loadData(true)}
@@ -192,7 +195,7 @@ export const MedicalRecordScreen: React.FC<MedicalRecordScreenProps> = ({
         {loading ? (
           <View style={styles.loadingWrap}>
             <ActivityIndicator size="large" color={COLORS.primary} />
-            <Text style={commonStyles.mutedText}>Загружаем данные из MyDoc API...</Text>
+            <Text style={commonStyles.mutedText}>Загружаем медкарту...</Text>
           </View>
         ) : null}
 
@@ -212,17 +215,17 @@ export const MedicalRecordScreen: React.FC<MedicalRecordScreenProps> = ({
                       {exam.service_name ?? 'Приём врача'}
                     </Text>
                     <Text style={commonStyles.mutedText}>
-                      {exam.doctor_name ?? 'Специалист'} • {exam.created_at}
+                      {exam.doctor_name ?? 'Специалист'} • {formatDateTimeRu(exam.created_at)}
                     </Text>
                   </View>
                   {exam.isLocalStub ? (
                     <StatusPill
-                      labelOverride="Локальный протокол"
+                      labelOverride="Черновик на устройстве"
                       toneOverride="pending"
                     />
                   ) : (
                     <StatusPill
-                      labelOverride="Подтверждено"
+                      labelOverride="Из MyDoc"
                       toneOverride="confirmed"
                     />
                   )}
@@ -265,7 +268,7 @@ export const MedicalRecordScreen: React.FC<MedicalRecordScreenProps> = ({
                     <StatusPill labelOverride="Чек ОФД" toneOverride="prepaid" />
                   </View>
                   <Text style={commonStyles.mutedText}>
-                    {chk.created_at}{' '}
+                    {formatDateRu(chk.created_at)}{' '}
                     {chk.fiscal_number ? `• ФП ${chk.fiscal_number}` : ''}
                   </Text>
                   {chk.url ? (
@@ -299,10 +302,10 @@ export const MedicalRecordScreen: React.FC<MedicalRecordScreenProps> = ({
                     <Text style={styles.payAmount}>{formatKzt(pay.amount)}</Text>
                     <StatusPill
                       labelOverride={pay.payment_type ?? 'Оплачено'}
-                      toneOverride="confirmed"
+                      toneOverride={pay.is_income ? 'confirmed' : 'cancelled'}
                     />
                   </View>
-                  <Text style={commonStyles.mutedText}>{pay.created_at}</Text>
+                  <Text style={commonStyles.mutedText}>{formatDateRu(pay.created_at)}</Text>
                   {pay.comment ? (
                     <Text style={styles.payComment}>{pay.comment}</Text>
                   ) : null}
@@ -316,16 +319,16 @@ export const MedicalRecordScreen: React.FC<MedicalRecordScreenProps> = ({
           <View style={{ gap: 14 }}>
             <View style={[commonStyles.card, styles.summaryCard]}>
               <Text style={commonStyles.mutedText}>
-                Финансовая сводка филиала
+                Оплачено в филиале
               </Text>
               <Text style={styles.summaryAmount}>{formatKzt(totalPaid)}</Text>
               <Text style={commonStyles.mutedText}>
-                Оплат в API: {payments.length} • Чеков ОФД: {checks.length}
+                Операций: {payments.length} • Чеков ОФД: {checks.length}
               </Text>
             </View>
 
             <Text style={commonStyles.sectionTitle}>
-              Протоколы УЗИ из API ({uziRecords.length})
+              Протоколы УЗИ ({uziRecords.length})
             </Text>
             {uziRecords.length === 0 ? (
               <EmptyState
@@ -342,7 +345,7 @@ export const MedicalRecordScreen: React.FC<MedicalRecordScreenProps> = ({
                         {rec.service_name ?? 'УЗИ'}
                       </Text>
                       <Text style={commonStyles.mutedText}>
-                        {rec.doctor_name ?? 'Специалист'} • {rec.created_at}
+                        {rec.doctor_name ?? 'Специалист'} • {formatDateTimeRu(rec.created_at)}
                       </Text>
                     </View>
                     <StatusPill labelOverride="УЗИ" toneOverride="prepaid" />

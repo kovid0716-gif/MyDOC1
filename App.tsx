@@ -91,7 +91,11 @@ export default function App() {
         if (saved) {
           setSession(saved);
         }
-        const loadedBranches = await mydocApi.getBranches(true);
+        // Справочники прогреваются заранее, чтобы первый экран открылся без ожидания.
+        void mydocApi.getUsers().catch(() => undefined);
+        void mydocApi.getStaffNames().catch(() => undefined);
+        void mydocApi.getServicesCatalog().catch(() => undefined);
+        const loadedBranches = await mydocApi.getBranches();
         if (loadedBranches.length > 0) {
           setBranches(loadedBranches);
         }
@@ -112,7 +116,7 @@ export default function App() {
             await localStore.saveSession(updated);
           }
         } else if (saved?.role === 'doctor') {
-          const freshDocs = await mydocApi.getUsers(true).catch(() => []);
+          const freshDocs = await mydocApi.getUsers().catch(() => []);
           const freshDoc = freshDocs.find((d) => d.id === saved.doctor.id);
           if (freshDoc) {
             const updated: AppSession = {
@@ -143,26 +147,16 @@ export default function App() {
         setSession(updated);
         await localStore.saveSession(updated);
       }
-      await Promise.allSettled([
-        mydocApi.getJournal({
-          branch_id: session.selectedBranchId,
-          patient_id: session.patient.id,
-          forceRefresh: true,
-        }),
-        mydocApi.getBookingServices(session.selectedBranchId, true),
-        mydocApi.getPatientSeeing(session.patient.id, session.selectedBranchId, true),
-        mydocApi.getJournalPayments(session.patient.id, session.selectedBranchId, true),
-        mydocApi.getPaymentChecks(session.patient.id),
-      ]);
+      await mydocApi.getServicesCatalog(true);
     } else if (session?.role === 'doctor') {
-      const freshDocs = await mydocApi.getUsers(true).catch(() => []);
+      const freshDocs = await mydocApi.getUsers().catch(() => []);
       const freshDoc = freshDocs.find((d) => d.id === session.doctor.id);
       if (freshDoc) {
         const updated: AppSession = { ...session, doctor: freshDoc };
         setSession(updated);
         await localStore.saveSession(updated);
       }
-      await mydocApi.getPatientsList(50, true).catch(() => []);
+      await mydocApi.getServicesCatalog(true);
     }
   };
 
@@ -207,7 +201,7 @@ export default function App() {
 
   return (
     <SafeAreaProvider>
-      <StatusBar style="dark" backgroundColor={COLORS.white} />
+      <StatusBar style="dark" />
       {!session ? (
         <View style={commonStyles.screen}>
           <SyncBanner />
@@ -272,6 +266,7 @@ export default function App() {
               patientId={doctorSelectedPatient.id}
               fallbackName={doctorSelectedPatient.name}
               doctor={session.doctor}
+              branches={branches}
               selectedBranchId={session.selectedBranchId}
               onBack={() => setDoctorSelectedPatient(null)}
             />

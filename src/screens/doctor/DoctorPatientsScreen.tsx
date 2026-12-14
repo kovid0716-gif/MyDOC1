@@ -14,7 +14,8 @@ import { mydocApi } from '../../api/mydocApi';
 import { ClinicHeader } from '../../components/ClinicHeader';
 import { EmptyState } from '../../components/EmptyState';
 import { COLORS, commonStyles } from '../../theme/theme';
-import { Branch, DoctorUser, Patient } from '../../types/mydoc';
+import { formatDateRu } from '../../utils/almatyDate';
+import { Branch, BranchPatient, DoctorUser } from '../../types/mydoc';
 
 interface DoctorPatientsScreenProps {
   doctor: DoctorUser;
@@ -31,7 +32,7 @@ export const DoctorPatientsScreen: React.FC<DoctorPatientsScreenProps> = ({
   onSelectBranch,
   onOpenPatient,
 }) => {
-  const [patients, setPatients] = useState<Patient[]>([]);
+  const [patients, setPatients] = useState<BranchPatient[]>([]);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -48,7 +49,7 @@ export const DoctorPatientsScreen: React.FC<DoctorPatientsScreenProps> = ({
     else setLoading(true);
     setError(null);
     try {
-      const list = await mydocApi.getPatientsList(50, isRefresh || true);
+      const list = await mydocApi.getBranchPatients(selectedBranchId);
       setPatients(list);
     } catch (e) {
       setError(
@@ -58,7 +59,7 @@ export const DoctorPatientsScreen: React.FC<DoctorPatientsScreenProps> = ({
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [selectedBranchId]);
 
   useEffect(() => {
     void loadPatients();
@@ -110,7 +111,7 @@ export const DoctorPatientsScreen: React.FC<DoctorPatientsScreenProps> = ({
         }
       >
         <View style={styles.refreshRow}>
-          <Text style={commonStyles.mutedText}>База пациентов MyDoc</Text>
+          <Text style={commonStyles.mutedText}>Пациентов в филиале: {loading ? '…' : patients.length}</Text>
           <TouchableOpacity
             style={styles.refreshBtn}
             onPress={() => void loadPatients(true)}
@@ -153,6 +154,15 @@ export const DoctorPatientsScreen: React.FC<DoctorPatientsScreenProps> = ({
                 <Text style={commonStyles.mutedText}>
                   {item.iin ? `ИИН ${item.iin}` : `ID ${item.id}`} •{' '}
                   {item.phone || 'Телефон не указан'}
+                </Text>
+                <Text style={commonStyles.mutedText}>
+                  {item.visits_count > 0
+                    ? `Записей: ${item.visits_count}${
+                        item.last_visit
+                          ? ` • последняя ${formatDateRu(item.last_visit)}`
+                          : ''
+                      }`
+                    : 'Записей в филиале нет'}
                 </Text>
               </View>
               <ChevronRight size={18} color={COLORS.textMuted} />

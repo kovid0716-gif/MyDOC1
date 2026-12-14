@@ -24,10 +24,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -46,16 +46,13 @@ jobs:
           fi
 
       - name: Install dependencies
-        run: npm install --legacy-peer-deps
+        run: npm ci --legacy-peer-deps
 
       - name: Expo Prebuild Android
         run: npx expo prebuild --platform android --clean --no-install
 
-      - name: Align Kotlin 1.9.25 and Release Signing
+      - name: Configure Release Signing
         run: |
-          if [ -f node_modules/@react-native/gradle-plugin/gradle/libs.versions.toml ]; then
-            sed -i 's/^kotlin = "1\.9\.[0-9]*"/kotlin = "1.9.25"/' node_modules/@react-native/gradle-plugin/gradle/libs.versions.toml
-          fi
           if [ ! -f android/app/mydoc-release.keystore ]; then
             keytool -genkeypair -v -storetype PKCS12 \
               -keystore android/app/mydoc-release.keystore \
@@ -63,18 +60,6 @@ jobs:
               -storepass mydoc123 -keypass mydoc123 \
               -dname "CN=MyDoc, OU=Mobile, O=MyDoc KZ, L=Almaty, S=Almaty, C=KZ"
           fi
-          if grep -q "^android.kotlinVersion=" android/gradle.properties; then
-            sed -i 's/^android.kotlinVersion=.*/android.kotlinVersion=1.9.25/' android/gradle.properties
-          else
-            echo "android.kotlinVersion=1.9.25" >> android/gradle.properties
-          fi
-          python3 -c '
-          p = "android/build.gradle"
-          c = open(p).read()
-          c = c.replace("classpath(\x27org.jetbrains.kotlin:kotlin-gradle-plugin\x27)", "classpath(\x27org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.25\x27)")
-          c = c.replace("classpath(\"org.jetbrains.kotlin:kotlin-gradle-plugin\")", "classpath(\"org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.25\")")
-          open(p, "w").write(c)
-          '
           if ! grep -q "mydoc-release.keystore" android/app/build.gradle; then
             python3 -c '
           p = "android/app/build.gradle"
@@ -98,7 +83,7 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon -Pandroid.kotlinVersion=1.9.25
+          ./gradlew assembleRelease --no-daemon
 
       - name: Locate APK
         id: apk
@@ -125,7 +110,7 @@ jobs:
           elif [ "${{ github.ref_type }}" = "tag" ]; then
             TAG="${{ github.ref_name }}"
           else
-            TAG="v1.1.${{ github.run_number }}"
+            TAG="v1.2.${{ github.run_number }}"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 

@@ -20,6 +20,7 @@ import {
   DoctorUser,
 } from '../../types/mydoc';
 import {
+  formatDateRu,
   formatShortTime,
   getUpcomingAlmatyDays,
 } from '../../utils/almatyDate';
@@ -62,9 +63,8 @@ export const DoctorScheduleScreen: React.FC<DoctorScheduleScreenProps> = ({
           branch_id: selectedBranchId,
           master_id: doctor.id,
           day: selectedDay,
-          forceRefresh: isRefresh,
         });
-        const sorted = [...list].sort((a, b) =>
+        const sorted = list.filter((a) => !a.is_cancelled).sort((a, b) =>
           a.time_from.localeCompare(b.time_from)
         );
         setAppointments(sorted);
@@ -135,7 +135,7 @@ export const DoctorScheduleScreen: React.FC<DoctorScheduleScreenProps> = ({
       >
         <View style={styles.sectionHeaderRow}>
           <Text style={commonStyles.sectionTitle}>
-            Приёмы на {selectedDay}
+            Приёмы на {formatDateRu(selectedDay)}{loading ? '' : ` (${appointments.length})`}
           </Text>
           <TouchableOpacity
             style={styles.refreshBtn}
@@ -167,7 +167,7 @@ export const DoctorScheduleScreen: React.FC<DoctorScheduleScreenProps> = ({
           />
         ) : (
           appointments.map((item) => {
-            const pid = item.patient_id ?? item.cl_id;
+            const pid = item.patient_id;
             return (
               <TouchableOpacity
                 key={String(item.id)}
@@ -183,6 +183,7 @@ export const DoctorScheduleScreen: React.FC<DoctorScheduleScreenProps> = ({
                     <Clock size={14} color={COLORS.primaryDark} />
                     <Text style={styles.timeText}>
                       {formatShortTime(item.time_from)}
+                      {item.time_to ? `–${formatShortTime(item.time_to)}` : ''}
                     </Text>
                   </View>
                   <StatusPill statusCode={item.status} />

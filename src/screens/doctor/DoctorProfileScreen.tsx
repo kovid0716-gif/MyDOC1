@@ -97,9 +97,11 @@ export const DoctorProfileScreen: React.FC<DoctorProfileScreenProps> = ({
           <View style={styles.infoRow}>
             <Stethoscope size={18} color={COLORS.primaryDark} />
             <View style={{ flex: 1 }}>
-              <Text style={styles.infoLabel}>Доступные филиалы (ID)</Text>
+              <Text style={styles.infoLabel}>Филиалы приёма</Text>
               <Text style={styles.infoValue}>
-                {doctor.branch_ids.join(', ')}
+                {doctor.branch_ids
+                  .map((id) => branches.find((b) => b.id === id)?.name ?? `№${id}`)
+                  .join(', ')}
               </Text>
             </View>
           </View>

@@ -52,6 +52,28 @@ const MONTHS_RU = [
   'дек',
 ];
 
+/** «2026-12-15» → «15 дек 2026». */
+export function formatDateRu(date?: string): string {
+  // Даты рождения MyDoc отдаёт и как 2000-01-31, и как 31.01.2000.
+  const iso = (date ?? '').replace(/^(\d{2})\.(\d{2})\.(\d{4})$/, '$3-$2-$1');
+  const match = iso.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) return date || '—';
+  return `${Number(match[3])} ${MONTHS_RU[Number(match[2]) - 1]} ${match[1]}`;
+}
+
+/** «2026-12-11 09:51» → «11 дек 2026, 09:51». */
+export function formatDateTimeRu(value?: string): string {
+  const time = (value ?? '').slice(11, 16);
+  return time ? `${formatDateRu(value)}, ${time}` : formatDateRu(value);
+}
+
+/** Подпись дня для ленты дат: «Ср» + «15 дек». */
+export function toDayChip(date: string): DayChipOption {
+  const [year, month, day] = date.split('-').map(Number);
+  const weekday = WEEKDAYS_RU[new Date(Date.UTC(year, month - 1, day)).getUTCDay()];
+  return { date, weekday, label: `${day} ${MONTHS_RU[month - 1]}` };
+}
+
 export interface DayChipOption {
   date: string;
   label: string;

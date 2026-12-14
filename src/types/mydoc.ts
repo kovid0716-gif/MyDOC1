@@ -15,23 +15,22 @@ export interface Patient {
   branch_id?: number;
   birth_date?: string;
   email?: string;
+  sex?: number; // 1 — мужской, 0 — женский
+  address?: string;
+  registered_at?: string;
+}
+
+export interface BranchPatient extends Patient {
+  visits_count: number;
+  last_visit?: string;
 }
 
 export interface DoctorUser {
   id: number;
   fullname: string;
-  login?: string;
   position?: string;
   phone?: string;
   branch_ids: number[];
-}
-
-export interface UserPosition {
-  id: number;
-  user_id: number;
-  branch_id: number;
-  position_name?: string;
-  specialty?: string;
 }
 
 export interface Country {
@@ -48,17 +47,17 @@ export interface AppointmentJournalItem {
   id: number;
   branch_id: number;
   patient_id?: number;
-  cl_id?: number;
   patient_name?: string;
   patient_phone?: string;
   master_id?: number;
   doctor_name?: string;
-  service_id?: number;
+  service_ids: number[];
   service_name?: string;
   day: string; // YYYY-MM-DD
   time_from: string; // HH:MM or HH:MM:SS
   time_to?: string;
   status: number; // 1-Ожидание, 2-Пришёл, 3-Не пришёл, 4-Подтвердил, 5-Предоплата
+  is_cancelled: boolean; // rec_status = 0
   comment?: string;
   price?: number;
 }
@@ -69,8 +68,11 @@ export interface BookingService {
   category_id?: number;
   category_name?: string;
   price?: number;
+  min_price?: number;
+  max_price?: number;
   duration?: number;
   branch_id?: number;
+  first_date?: string;
 }
 
 export interface BookingStaffMember {
@@ -78,6 +80,8 @@ export interface BookingStaffMember {
   fullname: string;
   specialty?: string;
   branch_id?: number;
+  price?: number;
+  duration?: number;
 }
 
 export interface BookingSlot {
@@ -94,13 +98,10 @@ export interface BookingAvailabilityResult {
 export interface CreateAppointmentPayload {
   branch_id: number;
   master_id: number;
-  service_ids: number | number[];
+  service_ids: number;
   day: string;
   time_from: string;
-  country_id?: number;
-  source?: number;
   cl_id: number;
-  comment?: string;
 }
 
 export interface PatientSeeingDetailItem {
@@ -123,7 +124,6 @@ export interface PatientSeeingRecord {
   created_at: string;
   details: PatientSeeingGroup[];
   isLocalStub?: boolean;
-  hasSignatureStamp?: boolean;
 }
 
 export interface JournalPayment {
@@ -131,6 +131,7 @@ export interface JournalPayment {
   client_id: number;
   branch_id: number;
   amount: number;
+  is_income: boolean;
   payment_type?: string;
   created_at: string;
   comment?: string;

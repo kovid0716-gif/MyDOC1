@@ -33,7 +33,7 @@ import {
 } from '../api/whatsappApi';
 import { COLORS, commonStyles } from '../theme/theme';
 import { AppSession, Branch, DoctorUser, Patient, UserRole } from '../types/mydoc';
-import { normalizeDigits } from '../utils/almatyDate';
+import { formatDateRu, normalizeDigits } from '../utils/almatyDate';
 
 interface LoginScreenProps {
   onAuthenticated: (session: AppSession) => void;
@@ -56,7 +56,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   // WhatsApp OTP state
   const [whatsAppCode, setWhatsAppCode] = useState('');
   const [pendingOtp, setPendingOtp] = useState<PendingWhatsAppOtp | null>(null);
-  const [pendingWhatsAppPatient, setPendingWhatsAppPatient] = useState<Patient | null>(null);
+  const [pendingWhatsAppPatients, setPendingWhatsAppPatients] = useState<Patient[]>([]);
+  // На один телефон в MyDoc бывает оформлено несколько карт — пациент выбирает свою.
+  const [patientChoices, setPatientChoices] = useState<Patient[]>([]);
   const [whatsAppSuccessNotice, setWhatsAppSuccessNotice] = useState<string | null>(null);
   const [resendSeconds, setResendSeconds] = useState(0);
 
@@ -108,7 +110,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
   const resetWhatsAppOtp = () => {
     setPendingOtp(null);
-    setPendingWhatsAppPatient(null);
+    setPendingWhatsAppPatients([]);
     setWhatsAppSuccessNotice(null);
     setWhatsAppCode('');
     setResendSeconds(0);
@@ -126,8 +128,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
     setLoading(true);
     try {
-      const patient = await mydocApi.findPatientByPhone(normalizedPhone);
-      if (!patient) {
+      const found = await mydocApi.findPatientsByPhone(normalizedPhone);
+      if (found.length === 0) {
         setError('Пациент с таким номером телефона не найден в MyDoc.');
         return;
       }
@@ -141,7 +143,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         expiresAtMs: Date.now() + 5 * 60 * 1000,
         attemptsLeft: 5,
       });
-      setPendingWhatsAppPatient(patient);
+      setPendingWhatsAppPatients(found);
       setWhatsAppCode('');
       setWhatsAppSuccessNotice(`6-значный код отправлен в WhatsApp на номер +${toDigits}.`);
       setResendSeconds(60);
@@ -160,7 +162,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       return;
     }
 
-    if (!pendingOtp || !pendingWhatsAppPatient) {
+    if (!pendingOtp || pendingWhatsAppPatients.length === 0) {
       setError('Сначала запросите код подтверждения в WhatsApp.');
       return;
     }
@@ -183,31 +185,32 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       return;
     }
 
-    setLoading(true);
-    try {
-      let availableBranches: Branch[] = [];
-      try {
-        availableBranches = await mydocApi.getBranches();
-      } catch {
-        availableBranches = [];
-      }
-      const defaultBranchId =
-        pendingWhatsAppPatient.branch_id &&
-        (availableBranches.length === 0 ||
-          availableBranches.some((b) => b.id === pendingWhatsAppPatient.branch_id))
-          ? pendingWhatsAppPatient.branch_id
-          : availableBranches[0]?.id ?? 2;
+    const verified = pendingWhatsAppPatients;
+    resetWhatsAppOtp();
+    await continueWithPatients(verified);
+  };
 
-      const authenticatedPatient = pendingWhatsAppPatient;
-      resetWhatsAppOtp();
-      onAuthenticated({
-        role: 'patient',
-        patient: authenticatedPatient,
-        selectedBranchId: defaultBranchId,
-      });
+  const signInPatient = async (patient: Patient) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const available = await mydocApi.getBranches();
+      const branch = available.find((b) => b.id === patient.branch_id) ?? available[0];
+      if (!branch) {
+        setError('MyDoc не вернул доступные филиалы.');
+        return;
+      }
+      onAuthenticated({ role: 'patient', patient, selectedBranchId: branch.id });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Ошибка подключения к MyDoc');
     } finally {
       setLoading(false);
     }
+  };
+
+  const continueWithPatients = async (found: Patient[]) => {
+    if (found.length === 1) await signInPatient(found[0]);
+    else setPatientChoices(found);
   };
 
   const handlePatientLogin = async () => {
@@ -240,18 +243,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
     setLoading(true);
     try {
-      let availableBranches: Branch[] = [];
-      try {
-        availableBranches = await mydocApi.getBranches();
-      } catch {
-        availableBranches = [];
-      }
-      const patient =
-        patientMode === 'phone'
-          ? await mydocApi.findPatientByPhone(phone)
-          : await mydocApi.findPatientByIin(iin);
+      const byIin = patientMode === 'iin' ? await mydocApi.findPatientByIin(iin) : null;
+      const found =
+        patientMode === 'iin'
+          ? byIin
+            ? [byIin]
+            : []
+          : await mydocApi.findPatientsByPhone(phone);
 
-      if (!patient) {
+      if (found.length === 0) {
         setError(
           patientMode === 'phone'
             ? 'Пациент с таким номером не найден в MyDoc.'
@@ -259,19 +259,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         );
         return;
       }
-
-      const defaultBranchId =
-        patient.branch_id &&
-        (availableBranches.length === 0 ||
-          availableBranches.some((b) => b.id === patient.branch_id))
-          ? patient.branch_id
-          : availableBranches[0]?.id ?? 2;
-
-      onAuthenticated({
-        role: 'patient',
-        patient,
-        selectedBranchId: defaultBranchId,
-      });
+      await continueWithPatients(found);
     } catch (e) {
       setError(
         e instanceof Error ? e.message : 'Ошибка подключения к MyDoc API'
@@ -293,8 +281,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     const preferredBranch =
       doctor.branch_ids.find((id) => branchList.some((b) => b.id === id)) ??
       doctor.branch_ids[0] ??
-      branchList[0]?.id ??
-      2;
+      branchList[0]?.id;
+    if (preferredBranch === undefined) {
+      setError('MyDoc не вернул филиалы врача. Нажмите «Обновить».');
+      return;
+    }
 
     onAuthenticated({
       role: 'doctor',
@@ -309,7 +300,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     return (
       d.fullname.toLowerCase().includes(q) ||
       String(d.id).includes(q) ||
-      (d.login ?? '').toLowerCase().includes(q) ||
       (d.position ?? '').toLowerCase().includes(q)
     );
   });
@@ -385,7 +375,45 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </TouchableOpacity>
           </View>
 
-          {role === 'patient' ? (
+          {role === 'patient' && patientChoices.length > 0 ? (
+            <View style={[commonStyles.card, styles.authCard]}>
+              <Text style={styles.cardHeading}>Выберите карту пациента</Text>
+              <Text style={commonStyles.mutedText}>
+                На этот номер в MyDoc оформлено карт: {patientChoices.length}
+              </Text>
+              {error ? (
+                <View style={styles.errorBox}>
+                  <Text style={styles.errorText}>{error}</Text>
+                </View>
+              ) : null}
+              {patientChoices.map((item) => (
+                <TouchableOpacity
+                  key={String(item.id)}
+                  style={styles.doctorItem}
+                  onPress={() => void signInPatient(item)}
+                  disabled={loading}
+                  activeOpacity={0.8}
+                >
+                  <View style={styles.doctorAvatar}>
+                    <User size={20} color={COLORS.primaryDark} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.doctorName}>{item.fio}</Text>
+                    <Text style={commonStyles.mutedText}>
+                      Карта №{item.id}
+                      {item.birth_date ? ` • ${formatDateRu(item.birth_date)}` : ''}
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+              ))}
+              <TouchableOpacity
+                style={commonStyles.outlineButton}
+                onPress={() => setPatientChoices([])}
+              >
+                <Text style={commonStyles.outlineButtonText}>Назад ко входу</Text>
+              </TouchableOpacity>
+            </View>
+          ) : role === 'patient' ? (
             <View style={[commonStyles.card, styles.authCard]}>
               <Text style={styles.cardHeading}>Вход в кабинет пациента</Text>
 
@@ -667,7 +695,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 </TouchableOpacity>
               </View>
               <Text style={commonStyles.mutedText}>
-                Вход по реальному профилю сотрудника (GET /users и /userpositions)
+                Действующие врачи двух филиалов из MyDoc
               </Text>
 
               <View style={styles.inputRow}>
@@ -676,7 +704,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   style={styles.inputInner}
                   value={doctorQuery}
                   onChangeText={setDoctorQuery}
-                  placeholder="Поиск по ФИО, логину или ID..."
+                  placeholder="Поиск по ФИО, специальности или ID..."
                   placeholderTextColor={COLORS.textMuted}
                 />
               </View>
@@ -717,12 +745,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       <View style={{ flex: 1 }}>
                         <Text style={styles.doctorName}>{item.fullname}</Text>
                         <Text style={styles.doctorPosition}>
-                          {item.position ?? 'Врач'} • ID {item.id}
+                          {item.position ?? 'Должность не указана'} • ID {item.id}
                         </Text>
                         <View style={styles.branchTagRow}>
                           <Building2 size={12} color={COLORS.textSecondary} />
                           <Text style={styles.branchTagText}>
-                            Филиалы: {item.branch_ids.join(', ')}
+                            {item.branch_ids
+                              .map((id) => branches.find((b) => b.id === id)?.name ?? `№${id}`)
+                              .join(', ')}
                           </Text>
                         </View>
                       </View>
