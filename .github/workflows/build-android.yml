@@ -19,8 +19,18 @@ jobs:
   build-android:
     name: Build Release APK
     runs-on: ubuntu-latest
+    env:
+      # Settings → Secrets and variables → Actions → Variables → API_URL
+      EXPO_PUBLIC_API_URL: ${{ vars.API_URL }}
 
     steps:
+      - name: Check server URL
+        run: |
+          case "$EXPO_PUBLIC_API_URL" in
+            https://*) ;;
+            *) echo "::error::Задайте переменную репозитория API_URL (https-адрес сервера MyDoc)"; exit 1 ;;
+          esac
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -110,7 +120,7 @@ jobs:
           elif [ "${{ github.ref_type }}" = "tag" ]; then
             TAG="${{ github.ref_name }}"
           else
-            TAG="v1.2.${{ github.run_number }}"
+            TAG="v1.3.${{ github.run_number }}"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -121,7 +131,7 @@ jobs:
           name: MyDoc Android ${{ steps.meta.outputs.tag }}
           body: |
             Автоматическая сборка Android APK для платформы **MyDoc**.
-            Тестовый вход пациента: `+7 777 788 8888` / `n65E7759`.
+            Вход по коду из SMS.
           files: app-release.apk
           generate_release_notes: false
         env:

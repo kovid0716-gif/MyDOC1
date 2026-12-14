@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, StyleSheet, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
@@ -10,6 +10,12 @@ import {
   User,
   Users,
 } from 'lucide-react-native';
+import {
+  clearSessionToken,
+  restoreSessionToken,
+  saveSessionToken,
+  setSessionExpiredHandler,
+} from './src/api/authApi';
 import { mydocApi } from './src/api/mydocApi';
 import { BottomTabBar, TabItem } from './src/components/BottomTabBar';
 import { SyncBanner } from './src/components/SyncBanner';
@@ -72,6 +78,13 @@ const DOCTOR_TABS: TabItem<DoctorTab>[] = [
   },
 ];
 
+/** Справочники прогреваются заранее, чтобы первый экран открылся без ожидания. */
+function preloadReferenceData(): void {
+  void mydocApi.getUsers().catch(() => undefined);
+  void mydocApi.getStaffNames().catch(() => undefined);
+  void mydocApi.getServicesCatalog().catch(() => undefined);
+}
+
 export default function App() {
   const [bootstrapping, setBootstrapping] = useState(true);
   const [session, setSession] = useState<AppSession | null>(null);
@@ -87,19 +100,21 @@ export default function App() {
   useEffect(() => {
     const init = async () => {
       try {
+        const hasToken = await restoreSessionToken();
         const saved = await localStore.getSession();
-        if (saved) {
-          setSession(saved);
+        if (!saved || !hasToken) {
+          // Сеанс старой версии или неполный: нужен вход по SMS.
+          await localStore.clearSession();
+          await clearSessionToken();
+          return;
         }
-        // Справочники прогреваются заранее, чтобы первый экран открылся без ожидания.
-        void mydocApi.getUsers().catch(() => undefined);
-        void mydocApi.getStaffNames().catch(() => undefined);
-        void mydocApi.getServicesCatalog().catch(() => undefined);
+        setSession(saved);
+        preloadReferenceData();
         const loadedBranches = await mydocApi.getBranches();
         if (loadedBranches.length > 0) {
           setBranches(loadedBranches);
         }
-        if (saved?.role === 'patient') {
+        if (saved.role === 'patient') {
           const freshPatient = await mydocApi.getPatientById(saved.patient.id).catch(() => null);
           if (freshPatient) {
             const validBranch =
@@ -115,7 +130,7 @@ export default function App() {
             setSession(updated);
             await localStore.saveSession(updated);
           }
-        } else if (saved?.role === 'doctor') {
+        } else if (saved.role === 'doctor') {
           const freshDocs = await mydocApi.getUsers().catch(() => []);
           const freshDoc = freshDocs.find((d) => d.id === saved.doctor.id);
           if (freshDoc) {
@@ -133,7 +148,12 @@ export default function App() {
         setBootstrapping(false);
       }
     };
+    setSessionExpiredHandler(() => {
+      void handleLogout();
+      Alert.alert('Сеанс завершён', 'Войдите заново по коду из SMS.');
+    });
     void init();
+    return () => setSessionExpiredHandler(null);
   }, []);
 
   const handleSyncAll = async (): Promise<void> => {
@@ -160,12 +180,14 @@ export default function App() {
     }
   };
 
-  const handleAuthenticated = async (newSession: AppSession) => {
+  const handleAuthenticated = async (newSession: AppSession, token: string) => {
+    await saveSessionToken(token);
     setSession(newSession);
     setPatientTab('home');
     setDoctorTab('schedule');
     setDoctorSelectedPatient(null);
     await localStore.saveSession(newSession);
+    preloadReferenceData();
     if (branches.length === 0) {
       try {
         const loaded = await mydocApi.getBranches(true);
@@ -184,9 +206,10 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    await localStore.clearSession();
     setSession(null);
     setDoctorSelectedPatient(null);
+    await clearSessionToken();
+    await localStore.clearSession();
   };
 
   if (bootstrapping) {
@@ -205,7 +228,7 @@ export default function App() {
       {!session ? (
         <View style={commonStyles.screen}>
           <SyncBanner />
-          <LoginScreen onAuthenticated={(s) => void handleAuthenticated(s)} />
+          <LoginScreen onAuthenticated={handleAuthenticated} />
         </View>
       ) : (
         <SafeAreaView style={commonStyles.screen} edges={['top']}>

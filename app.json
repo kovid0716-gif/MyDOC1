@@ -2,7 +2,7 @@
   "expo": {
     "name": "MyDoc",
     "slug": "mydoc-mobile",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "ios": {
@@ -11,7 +11,10 @@
     },
     "android": {
       "package": "kz.mydoc.mobile",
-      "versionCode": 2
-    }
+      "versionCode": 3
+    },
+    "plugins": [
+      "expo-secure-store"
+    ]
   }
 }

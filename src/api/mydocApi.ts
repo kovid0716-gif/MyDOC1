@@ -24,19 +24,14 @@ import {
   formatSecondsOfDay,
   formatShortTime,
   formatUnixDayToAlmaty,
-  normalizeDigits,
   parseTimeToSecondsOfDay,
 } from '../utils/almatyDate';
-
-const BASE_URL = 'https://api.my-doc.kz/api';
-const API_TOKEN = 'test-hkt-4c3a-8f1e-5d7c-9a2b4e6fqwee';
-const MIN_REQUEST_INTERVAL_MS = 2100;
+import { serverRequest } from './authApi';
 
 const CACHE_PREFIX = '@mydoc_cache_v5_';
 // Справочники (филиалы, врачи, услуги) меняются редко; записи, пациенты и
 // осмотры не кэшируются и всегда запрашиваются с сервера.
 const CACHE_TTL_MS = 1000 * 60 * 60 * 6;
-const REQUEST_TIMEOUT_MS = 20_000;
 const PAGE_LIMIT = 100;
 const MAX_PAGES = 20;
 
@@ -56,7 +51,6 @@ interface QueueTask<T> {
 class ApiQueue {
   private queue: QueueTask<unknown>[] = [];
   private isProcessing = false;
-  private lastCallTimestamp = 0;
   private listeners = new Set<QueueListener>();
 
   subscribe(listener: QueueListener): () => void {
@@ -110,21 +104,12 @@ class ApiQueue {
       return;
     }
 
-    const now = Date.now();
-    const elapsed = now - this.lastCallTimestamp;
-    if (this.lastCallTimestamp > 0 && elapsed < MIN_REQUEST_INTERVAL_MS) {
-      const waitMs = MIN_REQUEST_INTERVAL_MS - elapsed;
-      await new Promise((r) => setTimeout(r, waitMs));
-    }
-
     try {
-      this.lastCallTimestamp = Date.now();
       const result = await task.execute();
       task.resolve(result);
     } catch (error) {
       task.reject(error);
     } finally {
-      this.lastCallTimestamp = Date.now();
       await this.processNext();
     }
   }
@@ -132,73 +117,15 @@ class ApiQueue {
 
 export const apiQueue = new ApiQueue();
 
-async function queuedRequest<T>(
+/** Запросы идут по одному: паузу между обращениями к MyDoc выдерживает сервер. */
+function queuedRequest<T>(
   path: string,
   options: {
     method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
     body?: unknown;
   } = {}
 ): Promise<T> {
-  const { method = 'GET', body } = options;
-  const url = `${BASE_URL}${path}`;
-
-  return apiQueue.enqueue(async () => {
-    const headers: Record<string, string> = {
-      Authorization: API_TOKEN,
-      Accept: 'application/json',
-    };
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    let response: Response;
-    let text: string;
-    try {
-      response = await fetch(url, {
-        method,
-        headers,
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: controller.signal,
-      });
-      text = await response.text();
-    } catch {
-      throw new Error(
-        method === 'GET'
-          ? 'Нет связи с сервером MyDoc. Проверьте интернет и нажмите «Обновить».'
-          : 'Нет ответа от сервера MyDoc. Обновите список записей, прежде чем повторять действие.'
-      );
-    } finally {
-      clearTimeout(timer);
-    }
-
-    let parsed: unknown = null;
-    if (text) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = text;
-      }
-    }
-
-    if (!response.ok) {
-      const errObj = parsed as Record<string, unknown> | null;
-      const msg =
-        (errObj && (errObj.Error || errObj.message || errObj.error || errObj.detail)) ||
-        `HTTP ${response.status}: ${response.statusText}`;
-      throw new Error(String(msg));
-    }
-
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const obj = parsed as Record<string, unknown>;
-      if (obj.IsSuccess === false) {
-        throw new Error(String(obj.Error || 'Ошибка API MyDoc'));
-      }
-    }
-
-    return parsed as T;
-  });
+  return apiQueue.enqueue(() => serverRequest<T>(`/api${path}`, options));
 }
 
 function unwrapDataNode(raw: unknown): unknown {
@@ -306,7 +233,7 @@ async function getCachedOrFetch<T>(
   return fresh;
 }
 
-function mapPatient(r: Record<string, unknown>): Patient {
+export function mapPatient(r: Record<string, unknown>): Patient {
   const fio = String(
     r.fio ||
       r.fullname ||
@@ -554,23 +481,6 @@ export const mydocApi = {
       },
       forceRefresh
     );
-  },
-
-  /** Все карты с этим номером: в MyDoc один телефон бывает у нескольких пациентов. */
-  async findPatientsByPhone(phoneInput: string): Promise<Patient[]> {
-    const tail10 = normalizeDigits(phoneInput).slice(-10);
-    if (tail10.length !== 10) return [];
-    const rows = await fetchAll('/patients', { phone: tail10 });
-    return rows
-      .map(mapPatient)
-      .filter((p) => normalizeDigits(p.phone).slice(-10) === tail10);
-  },
-
-  async findPatientByIin(iinInput: string): Promise<Patient | null> {
-    const iin = normalizeDigits(iinInput);
-    if (iin.length !== 12) return null;
-    const rows = await fetchAll('/patients', { iin });
-    return rows.map(mapPatient).find((p) => normalizeDigits(p.iin) === iin) ?? null;
   },
 
   async getPatientById(patientId: number): Promise<Patient | null> {

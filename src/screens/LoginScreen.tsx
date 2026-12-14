@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  FlatList,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
@@ -13,296 +12,334 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
-  Building2,
   KeyRound,
-  MessageCircle,
   Phone,
-  RotateCcw,
-  Search,
   ShieldCheck,
   Stethoscope,
   User,
-  UserCheck,
 } from 'lucide-react-native';
-import { mydocApi } from '../api/mydocApi';
-import {
-  generateSixDigitCode,
-  normalizeWhatsAppPhone,
-  PendingWhatsAppOtp,
-  sendWhatsAppOtpCode,
-} from '../api/whatsappApi';
+import { authApi, clearSessionToken, PhoneVerified, saveSessionToken } from '../api/authApi';
+import { mapPatient, mydocApi } from '../api/mydocApi';
 import { COLORS, commonStyles } from '../theme/theme';
-import { AppSession, Branch, DoctorUser, Patient, UserRole } from '../types/mydoc';
+import { AppSession, UserRole } from '../types/mydoc';
 import { formatDateRu, normalizeDigits } from '../utils/almatyDate';
 
 interface LoginScreenProps {
-  onAuthenticated: (session: AppSession) => void;
+  onAuthenticated: (session: AppSession, token: string) => Promise<void>;
 }
 
-const MODERATOR_PHONE = '+7 777 788 8888';
-const MODERATOR_PASSWORD = 'n65E7759';
+type Step = 'phone' | 'code' | 'cards' | 'register';
 
-export const LoginScreen: React.FC<LoginScreenProps> = ({
-  onAuthenticated,
-}) => {
+const RESEND_SECONDS = 60;
+
+export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
   const [role, setRole] = useState<UserRole>('patient');
-  const [patientMode, setPatientMode] = useState<'phone' | 'iin' | 'whatsapp'>('phone');
-  const [phone, setPhone] = useState(MODERATOR_PHONE);
+  const [step, setStep] = useState<Step>('phone');
+  const [phone, setPhone] = useState('+7 ');
+  const [code, setCode] = useState('');
+  const [verified, setVerified] = useState<PhoneVerified | null>(null);
+  const [fio, setFio] = useState('');
   const [iin, setIin] = useState('');
-  const [password, setPassword] = useState(MODERATOR_PASSWORD);
+  const [branchId, setBranchId] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  // WhatsApp OTP state
-  const [whatsAppCode, setWhatsAppCode] = useState('');
-  const [pendingOtp, setPendingOtp] = useState<PendingWhatsAppOtp | null>(null);
-  const [pendingWhatsAppPatients, setPendingWhatsAppPatients] = useState<Patient[]>([]);
-  // На один телефон в MyDoc бывает оформлено несколько карт — пациент выбирает свою.
-  const [patientChoices, setPatientChoices] = useState<Patient[]>([]);
-  const [whatsAppSuccessNotice, setWhatsAppSuccessNotice] = useState<string | null>(null);
   const [resendSeconds, setResendSeconds] = useState(0);
-
-  // Doctor mode state
-  const [doctors, setDoctors] = useState<DoctorUser[]>([]);
-  const [branches, setBranches] = useState<Branch[]>([]);
-  const [loadingDoctors, setLoadingDoctors] = useState(false);
-  const [doctorQuery, setDoctorQuery] = useState('');
 
   useEffect(() => {
     if (resendSeconds <= 0) return;
-    const id = setTimeout(() => setResendSeconds((s) => Math.max(0, s - 1)), 1000);
+    const id = setTimeout(() => setResendSeconds((s) => s - 1), 1000);
     return () => clearTimeout(id);
   }, [resendSeconds]);
 
-  useEffect(() => {
-    if (role === 'doctor' && doctors.length === 0) {
-      void loadDoctorsAndBranches(false);
-    }
-  }, [role]);
-
-  const loadDoctorsAndBranches = async (forceRefresh = false) => {
-    setLoadingDoctors(true);
-    setError(null);
-    try {
-      const [loadedBranches, loadedDoctors] = await Promise.all([
-        mydocApi.getBranches(forceRefresh),
-        mydocApi.getUsers(forceRefresh),
-      ]);
-      setBranches(loadedBranches);
-      setDoctors(loadedDoctors);
-    } catch (e) {
-      setError(
-        e instanceof Error
-          ? e.message
-          : 'Не удалось загрузить список врачей'
-      );
-    } finally {
-      setLoadingDoctors(false);
-    }
-  };
-
-  const resetModeratorCredentials = () => {
-    setPatientMode('phone');
-    setPhone(MODERATOR_PHONE);
-    setPassword(MODERATOR_PASSWORD);
+  const goTo = (next: Step) => {
+    setStep(next);
     setError(null);
   };
 
-  const resetWhatsAppOtp = () => {
-    setPendingOtp(null);
-    setPendingWhatsAppPatients([]);
-    setWhatsAppSuccessNotice(null);
-    setWhatsAppCode('');
+  const restart = () => {
+    setCode('');
+    setVerified(null);
     setResendSeconds(0);
-    setError(null);
+    goTo('phone');
   };
 
-  const handleSendWhatsAppCode = async () => {
-    setError(null);
-    setWhatsAppSuccessNotice(null);
-    const normalizedPhone = normalizeWhatsAppPhone(phone);
-    if (normalizedPhone.length < 10) {
-      setError('Введите корректный номер телефона для WhatsApp.');
-      return;
-    }
-
+  const run = async (action: () => Promise<void>) => {
     setLoading(true);
+    setError(null);
     try {
-      const found = await mydocApi.findPatientsByPhone(normalizedPhone);
-      if (found.length === 0) {
-        setError('Пациент с таким номером телефона не найден в MyDoc.');
-        return;
-      }
-
-      const code = generateSixDigitCode();
-      const toDigits = await sendWhatsAppOtpCode(normalizedPhone, code);
-      setPendingOtp({
-        phoneE164: toDigits,
-        displayPhone: phone,
-        code,
-        expiresAtMs: Date.now() + 5 * 60 * 1000,
-        attemptsLeft: 5,
-      });
-      setPendingWhatsAppPatients(found);
-      setWhatsAppCode('');
-      setWhatsAppSuccessNotice(`6-значный код отправлен в WhatsApp на номер +${toDigits}.`);
-      setResendSeconds(60);
+      await action();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Не удалось отправить код в WhatsApp');
+      setError(e instanceof Error ? e.message : 'Не удалось выполнить действие');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleVerifyWhatsAppCode = async () => {
-    setError(null);
-    const cleanCode = normalizeDigits(whatsAppCode);
-    if (cleanCode.length !== 6) {
-      setError('Введите 6-значный код из WhatsApp.');
-      return;
-    }
-
-    if (!pendingOtp || pendingWhatsAppPatients.length === 0) {
-      setError('Сначала запросите код подтверждения в WhatsApp.');
-      return;
-    }
-
-    if (Date.now() > pendingOtp.expiresAtMs) {
-      resetWhatsAppOtp();
-      setError('Срок действия кода истёк (5 минут). Запросите новый код.');
-      return;
-    }
-
-    if (cleanCode !== pendingOtp.code) {
-      const remaining = pendingOtp.attemptsLeft - 1;
-      if (remaining <= 0) {
-        resetWhatsAppOtp();
-        setError('Превышено число попыток. Запросите новый код в WhatsApp.');
-      } else {
-        setPendingOtp({ ...pendingOtp, attemptsLeft: remaining });
-        setError(`Неверный код из WhatsApp. Осталось попыток: ${remaining}.`);
-      }
-      return;
-    }
-
-    const verified = pendingWhatsAppPatients;
-    resetWhatsAppOtp();
-    await continueWithPatients(verified);
-  };
-
-  const signInPatient = async (patient: Patient) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const available = await mydocApi.getBranches();
-      const branch = available.find((b) => b.id === patient.branch_id) ?? available[0];
-      if (!branch) {
-        setError('MyDoc не вернул доступные филиалы.');
-        return;
-      }
-      onAuthenticated({ role: 'patient', patient, selectedBranchId: branch.id });
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Ошибка подключения к MyDoc');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const continueWithPatients = async (found: Patient[]) => {
-    if (found.length === 1) await signInPatient(found[0]);
-    else setPatientChoices(found);
-  };
-
-  const handlePatientLogin = async () => {
-    setError(null);
-    if (!password.trim()) {
-      setError('Введите пароль для входа.');
-      return;
-    }
-
-    if (patientMode === 'phone') {
-      const digits = normalizeDigits(phone);
-      if (digits.length < 10) {
-        setError('Введите корректный номер телефона.');
-        return;
-      }
-      if (
-        (digits === '77777888888' || digits.endsWith('7777888888')) &&
-        password.trim() !== MODERATOR_PASSWORD
-      ) {
-        setError('Неверный пароль для тестового аккаунта модератора.');
-        return;
-      }
-    } else {
-      const iinDigits = normalizeDigits(iin);
-      if (iinDigits.length !== 12) {
-        setError('ИИН должен содержать ровно 12 цифр.');
-        return;
-      }
-    }
-
-    setLoading(true);
-    try {
-      const byIin = patientMode === 'iin' ? await mydocApi.findPatientByIin(iin) : null;
-      const found =
-        patientMode === 'iin'
-          ? byIin
-            ? [byIin]
-            : []
-          : await mydocApi.findPatientsByPhone(phone);
-
-      if (found.length === 0) {
-        setError(
-          patientMode === 'phone'
-            ? 'Пациент с таким номером не найден в MyDoc.'
-            : 'Пациент с указанным ИИН не найден в MyDoc.'
-        );
-        return;
-      }
-      await continueWithPatients(found);
-    } catch (e) {
-      setError(
-        e instanceof Error ? e.message : 'Ошибка подключения к MyDoc API'
-      );
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleDoctorSelect = async (doctor: DoctorUser) => {
-    let branchList = branches;
-    if (branchList.length === 0) {
-      try {
-        branchList = await mydocApi.getBranches();
-      } catch {
-        branchList = [];
-      }
-    }
-    const preferredBranch =
-      doctor.branch_ids.find((id) => branchList.some((b) => b.id === id)) ??
-      doctor.branch_ids[0] ??
-      branchList[0]?.id;
-    if (preferredBranch === undefined) {
-      setError('MyDoc не вернул филиалы врача. Нажмите «Обновить».');
-      return;
-    }
-
-    onAuthenticated({
-      role: 'doctor',
-      doctor,
-      selectedBranchId: preferredBranch,
+  const requestCode = () =>
+    run(async () => {
+      await authApi.requestCode(role, phone);
+      setCode('');
+      setResendSeconds(RESEND_SECONDS);
+      setStep('code');
     });
+
+  const enterAsPatient = async (auth: { token: string; patient: Record<string, unknown> }) => {
+    const patient = mapPatient(auth.patient);
+    const branchIds = (verified?.branches ?? []).map((b) => Number(b.id));
+    const selectedBranchId =
+      branchIds.find((id) => id === patient.branch_id) ?? branchIds[0] ?? patient.branch_id;
+    if (!selectedBranchId) throw new Error('MyDoc не вернул доступные филиалы.');
+    await onAuthenticated({ role: 'patient', patient, selectedBranchId }, auth.token);
   };
 
-  const filteredDoctors = doctors.filter((d) => {
-    const q = doctorQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      d.fullname.toLowerCase().includes(q) ||
-      String(d.id).includes(q) ||
-      (d.position ?? '').toLowerCase().includes(q)
-    );
-  });
+  const enterAsDoctor = async () => {
+    const { token, doctor_id } = await authApi.verifyDoctor(phone, code);
+    // Список врачей доступен только вошедшим, поэтому токен нужен до запроса.
+    await saveSessionToken(token);
+    try {
+      const doctor = (await mydocApi.getUsers(true)).find((d) => d.id === doctor_id);
+      if (!doctor) throw new Error('Врач не найден среди сотрудников, ведущих приём.');
+      await onAuthenticated(
+        { role: 'doctor', doctor, selectedBranchId: doctor.branch_ids[0] },
+        token
+      );
+    } catch (e) {
+      await clearSessionToken();
+      // Код уже использован, его нельзя отправить второй раз.
+      restart();
+      throw e;
+    }
+  };
+
+  const verifyCode = () =>
+    run(async () => {
+      if (role === 'doctor') {
+        await enterAsDoctor();
+        return;
+      }
+      const result = await authApi.verifyPatient(phone, code);
+      setVerified(result);
+      setBranchId(result.branches.length > 0 ? Number(result.branches[0].id) : null);
+      setStep(result.cards.length > 0 ? 'cards' : 'register');
+    });
+
+  const selectCard = (cardId: number) =>
+    run(async () => {
+      if (verified) await enterAsPatient(await authApi.selectCard(verified.phone_token, cardId));
+    });
+
+  const register = () =>
+    run(async () => {
+      if (!verified || !branchId) return;
+      await enterAsPatient(
+        await authApi.register(verified.phone_token, { fio: fio.trim(), iin, branch_id: branchId })
+      );
+    });
+
+  const renderError = () =>
+    error ? (
+      <View style={styles.errorBox}>
+        <Text style={styles.errorText}>{error}</Text>
+      </View>
+    ) : null;
+
+  const renderSubmit = (title: string, onPress: () => void, enabled: boolean) => (
+    <TouchableOpacity
+      style={[commonStyles.primaryButton, (loading || !enabled) && { opacity: 0.6 }]}
+      onPress={onPress}
+      disabled={loading || !enabled}
+      activeOpacity={0.85}
+    >
+      {loading ? (
+        <ActivityIndicator color={COLORS.white} />
+      ) : (
+        <Text style={commonStyles.primaryButtonText}>{title}</Text>
+      )}
+    </TouchableOpacity>
+  );
+
+  const renderPhoneStep = () => (
+    <>
+      <Text style={styles.cardHeading}>
+        {role === 'patient' ? 'Вход для пациента' : 'Вход для врача'}
+      </Text>
+      <Text style={commonStyles.mutedText}>
+        {role === 'patient'
+          ? 'Пришлём код в SMS. Если карты ещё нет, её можно оформить после входа.'
+          : 'Код придёт на рабочий номер, который указала клиника.'}
+      </Text>
+      <View style={styles.fieldGroup}>
+        <Text style={styles.fieldLabel}>Номер телефона</Text>
+        <View style={styles.inputRow}>
+          <Phone size={18} color={COLORS.textSecondary} />
+          <TextInput
+            style={styles.inputInner}
+            value={phone}
+            onChangeText={setPhone}
+            placeholder="+7 701 000 00 00"
+            placeholderTextColor={COLORS.textMuted}
+            keyboardType="phone-pad"
+            textContentType="telephoneNumber"
+            autoComplete="tel"
+          />
+        </View>
+      </View>
+      {renderError()}
+      {renderSubmit('Получить код', () => void requestCode(), normalizeDigits(phone).length >= 10)}
+    </>
+  );
+
+  const renderCodeStep = () => (
+    <>
+      <Text style={styles.cardHeading}>Введите код из SMS</Text>
+      <Text style={commonStyles.mutedText}>
+        {role === 'patient'
+          ? `Отправили 6 цифр на номер ${phone.trim()}. Код действует 5 минут.`
+          : `Если номер ${phone.trim()} есть в списке врачей, на него придёт код. Он действует 5 минут.`}
+      </Text>
+      <View style={styles.inputRow}>
+        <KeyRound size={18} color={COLORS.textSecondary} />
+        <TextInput
+          style={styles.codeInput}
+          value={code}
+          onChangeText={(value) => setCode(normalizeDigits(value).slice(0, 6))}
+          placeholder="000000"
+          placeholderTextColor={COLORS.textMuted}
+          keyboardType="number-pad"
+          textContentType="oneTimeCode"
+          autoComplete="sms-otp"
+          accessibilityLabel="Код из SMS"
+          autoFocus
+        />
+      </View>
+      {renderError()}
+      {renderSubmit('Войти', () => void verifyCode(), code.length === 6)}
+      <View style={styles.otpFooterRow}>
+        <TouchableOpacity onPress={restart} disabled={loading}>
+          <Text style={styles.otpLinkMuted}>Изменить номер</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          disabled={loading || resendSeconds > 0}
+          onPress={() => void requestCode()}
+        >
+          <Text style={[styles.otpLinkActive, resendSeconds > 0 && { color: COLORS.textMuted }]}>
+            {resendSeconds > 0 ? `Повторить через ${resendSeconds} с` : 'Отправить повторно'}
+          </Text>
+        </TouchableOpacity>
+      </View>
+    </>
+  );
+
+  const renderCardsStep = () => (
+    <>
+      <Text style={styles.cardHeading}>Выберите карту пациента</Text>
+      <Text style={commonStyles.mutedText}>
+        На этот номер в MyDoc оформлено карт: {verified?.cards.length ?? 0}
+      </Text>
+      {renderError()}
+      {(verified?.cards ?? []).map(mapPatient).map((item) => (
+        <TouchableOpacity
+          key={item.id}
+          style={[styles.patientItem, loading && { opacity: 0.6 }]}
+          onPress={() => void selectCard(item.id)}
+          disabled={loading}
+          activeOpacity={0.8}
+        >
+          <View style={styles.avatar}>
+            <User size={20} color={COLORS.primaryDark} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.patientName}>{item.fio}</Text>
+            <Text style={commonStyles.mutedText}>
+              Карта №{item.id}
+              {item.birth_date ? ` • ${formatDateRu(item.birth_date)}` : ''}
+            </Text>
+          </View>
+        </TouchableOpacity>
+      ))}
+      <TouchableOpacity
+        style={commonStyles.outlineButton}
+        onPress={() => goTo('register')}
+        disabled={loading}
+      >
+        <Text style={commonStyles.outlineButtonText}>Оформить новую карту</Text>
+      </TouchableOpacity>
+      <TouchableOpacity onPress={restart} disabled={loading}>
+        <Text style={styles.otpLinkMuted}>Войти с другим номером</Text>
+      </TouchableOpacity>
+    </>
+  );
+
+  const renderRegisterStep = () => (
+    <>
+      <Text style={styles.cardHeading}>Новая карта пациента</Text>
+      <Text style={commonStyles.mutedText}>
+        Карта появится в MyDoc с номером {phone.trim()}. Дату рождения и пол определим по ИИН.
+      </Text>
+      <View style={styles.fieldGroup}>
+        <Text style={styles.fieldLabel}>Фамилия, имя и отчество</Text>
+        <View style={styles.inputRow}>
+          <User size={18} color={COLORS.textSecondary} />
+          <TextInput
+            style={styles.inputInner}
+            value={fio}
+            onChangeText={setFio}
+            placeholder="Как в удостоверении"
+            placeholderTextColor={COLORS.textMuted}
+            autoCapitalize="words"
+            textContentType="name"
+            autoComplete="name"
+          />
+        </View>
+      </View>
+      <View style={styles.fieldGroup}>
+        <Text style={styles.fieldLabel}>ИИН</Text>
+        <View style={styles.inputRow}>
+          <ShieldCheck size={18} color={COLORS.textSecondary} />
+          <TextInput
+            style={styles.inputInner}
+            value={iin}
+            onChangeText={(value) => setIin(normalizeDigits(value).slice(0, 12))}
+            placeholder="12 цифр"
+            placeholderTextColor={COLORS.textMuted}
+            keyboardType="number-pad"
+          />
+        </View>
+      </View>
+      <View style={styles.fieldGroup}>
+        <Text style={styles.fieldLabel}>Филиал</Text>
+        <View style={styles.subSwitcher}>
+          {(verified?.branches ?? []).map((branch) => {
+            const active = Number(branch.id) === branchId;
+            return (
+              <TouchableOpacity
+                key={String(branch.id)}
+                style={[styles.subTab, active && styles.subTabActive]}
+                onPress={() => setBranchId(Number(branch.id))}
+                accessibilityState={{ selected: active }}
+              >
+                <Text style={[styles.subTabText, active && styles.subTabTextActive]}>
+                  {String(branch.name ?? `Филиал №${branch.id}`)}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      </View>
+      {renderError()}
+      {renderSubmit(
+        'Создать карту и войти',
+        () => void register(),
+        fio.trim().includes(' ') && iin.length === 12 && branchId !== null
+      )}
+      <TouchableOpacity
+        onPress={() => (verified?.cards.length ? goTo('cards') : restart())}
+        disabled={loading}
+      >
+        <Text style={styles.otpLinkMuted}>Назад</Text>
+      </TouchableOpacity>
+    </>
+  );
 
   return (
     <SafeAreaView style={commonStyles.screen} edges={['top', 'bottom']}>
@@ -324,444 +361,38 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </Text>
           </View>
 
-          {/* Role switcher */}
-          <View style={styles.roleSwitcher}>
-            <TouchableOpacity
-              style={[
-                styles.roleTab,
-                role === 'patient' && styles.roleTabActive,
-              ]}
-              onPress={() => {
-                setRole('patient');
-                setError(null);
-              }}
-            >
-              <User
-                size={18}
-                color={role === 'patient' ? COLORS.white : COLORS.textSecondary}
-              />
-              <Text
-                style={[
-                  styles.roleTabText,
-                  role === 'patient' && styles.roleTabTextActive,
-                ]}
-              >
-                Я пациент
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[
-                styles.roleTab,
-                role === 'doctor' && styles.roleTabActive,
-              ]}
-              onPress={() => {
-                setRole('doctor');
-                setError(null);
-              }}
-            >
-              <Stethoscope
-                size={18}
-                color={role === 'doctor' ? COLORS.white : COLORS.textSecondary}
-              />
-              <Text
-                style={[
-                  styles.roleTabText,
-                  role === 'doctor' && styles.roleTabTextActive,
-                ]}
-              >
-                Я врач
-              </Text>
-            </TouchableOpacity>
-          </View>
-
-          {role === 'patient' && patientChoices.length > 0 ? (
-            <View style={[commonStyles.card, styles.authCard]}>
-              <Text style={styles.cardHeading}>Выберите карту пациента</Text>
-              <Text style={commonStyles.mutedText}>
-                На этот номер в MyDoc оформлено карт: {patientChoices.length}
-              </Text>
-              {error ? (
-                <View style={styles.errorBox}>
-                  <Text style={styles.errorText}>{error}</Text>
-                </View>
-              ) : null}
-              {patientChoices.map((item) => (
-                <TouchableOpacity
-                  key={String(item.id)}
-                  style={styles.doctorItem}
-                  onPress={() => void signInPatient(item)}
-                  disabled={loading}
-                  activeOpacity={0.8}
-                >
-                  <View style={styles.doctorAvatar}>
-                    <User size={20} color={COLORS.primaryDark} />
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.doctorName}>{item.fio}</Text>
-                    <Text style={commonStyles.mutedText}>
-                      Карта №{item.id}
-                      {item.birth_date ? ` • ${formatDateRu(item.birth_date)}` : ''}
-                    </Text>
-                  </View>
-                </TouchableOpacity>
-              ))}
-              <TouchableOpacity
-                style={commonStyles.outlineButton}
-                onPress={() => setPatientChoices([])}
-              >
-                <Text style={commonStyles.outlineButtonText}>Назад ко входу</Text>
-              </TouchableOpacity>
-            </View>
-          ) : role === 'patient' ? (
-            <View style={[commonStyles.card, styles.authCard]}>
-              <Text style={styles.cardHeading}>Вход в кабинет пациента</Text>
-
-              <View style={styles.subSwitcher}>
-                <TouchableOpacity
-                  style={[
-                    styles.subTab,
-                    patientMode === 'phone' && styles.subTabActive,
-                  ]}
-                  onPress={() => {
-                    setPatientMode('phone');
-                    setError(null);
-                  }}
-                >
-                  <Text
-                    style={[
-                      styles.subTabText,
-                      patientMode === 'phone' && styles.subTabTextActive,
-                    ]}
-                  >
-                    Телефон
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[
-                    styles.subTab,
-                    patientMode === 'iin' && styles.subTabActive,
-                  ]}
-                  onPress={() => {
-                    setPatientMode('iin');
-                    setError(null);
-                  }}
-                >
-                  <Text
-                    style={[
-                      styles.subTabText,
-                      patientMode === 'iin' && styles.subTabTextActive,
-                    ]}
-                  >
-                    ИИН
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[
-                    styles.subTab,
-                    patientMode === 'whatsapp' && styles.subTabActive,
-                  ]}
-                  onPress={() => {
-                    setPatientMode('whatsapp');
-                    setError(null);
-                  }}
-                >
-                  <Text
-                    style={[
-                      styles.subTabText,
-                      patientMode === 'whatsapp' && styles.subTabTextActive,
-                    ]}
-                  >
-                    WhatsApp
-                  </Text>
-                </TouchableOpacity>
-              </View>
-
-              {patientMode === 'whatsapp' ? (
-                !pendingOtp ? (
-                  <>
-                    <View style={styles.fieldGroup}>
-                      <Text style={styles.fieldLabel}>Номер WhatsApp</Text>
-                      <View style={styles.inputRow}>
-                        <Phone size={18} color={COLORS.textSecondary} />
-                        <TextInput
-                          style={styles.inputInner}
-                          value={phone}
-                          onChangeText={setPhone}
-                          placeholder="+7 777 788 8888"
-                          placeholderTextColor={COLORS.textMuted}
-                          keyboardType="phone-pad"
-                        />
-                      </View>
-                    </View>
-
-                    {error ? (
-                      <View style={styles.errorBox}>
-                        <Text style={styles.errorText}>{error}</Text>
-                      </View>
-                    ) : null}
-
-                    <TouchableOpacity
-                      style={[commonStyles.primaryButton, loading && { opacity: 0.7 }]}
-                      onPress={() => void handleSendWhatsAppCode()}
-                      disabled={loading}
-                      activeOpacity={0.85}
-                    >
-                      {loading ? (
-                        <ActivityIndicator color={COLORS.white} />
-                      ) : (
-                        <>
-                          <MessageCircle size={18} color={COLORS.white} />
-                          <Text style={commonStyles.primaryButtonText}>
-                            Отправить код в WhatsApp
-                          </Text>
-                        </>
-                      )}
-                    </TouchableOpacity>
-                  </>
-                ) : (
-                  <>
-                    {whatsAppSuccessNotice ? (
-                      <View style={styles.successBox}>
-                        <Text style={styles.successText}>{whatsAppSuccessNotice}</Text>
-                      </View>
-                    ) : null}
-
-                    <View style={styles.fieldGroup}>
-                      <Text style={styles.fieldLabel}>6-значный код из WhatsApp</Text>
-                      <View style={styles.inputRow}>
-                        <KeyRound size={18} color={COLORS.textSecondary} />
-                        <TextInput
-                          style={styles.inputInner}
-                          value={whatsAppCode}
-                          onChangeText={(val) =>
-                            setWhatsAppCode(normalizeDigits(val).slice(0, 6))
-                          }
-                          placeholder="000000"
-                          placeholderTextColor={COLORS.textMuted}
-                          keyboardType="number-pad"
-                          maxLength={6}
-                        />
-                      </View>
-                    </View>
-
-                    {error ? (
-                      <View style={styles.errorBox}>
-                        <Text style={styles.errorText}>{error}</Text>
-                      </View>
-                    ) : null}
-
-                    <TouchableOpacity
-                      style={[
-                        commonStyles.primaryButton,
-                        (loading || whatsAppCode.length !== 6) && { opacity: 0.7 },
-                      ]}
-                      onPress={() => void handleVerifyWhatsAppCode()}
-                      disabled={loading || whatsAppCode.length !== 6}
-                      activeOpacity={0.85}
-                    >
-                      {loading ? (
-                        <ActivityIndicator color={COLORS.white} />
-                      ) : (
-                        <Text style={commonStyles.primaryButtonText}>
-                          Подтвердить и войти
-                        </Text>
-                      )}
-                    </TouchableOpacity>
-
-                    <View style={styles.otpFooterRow}>
-                      <TouchableOpacity onPress={resetWhatsAppOtp}>
-                        <Text style={styles.otpLinkMuted}>Изменить номер</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        disabled={loading || resendSeconds > 0}
-                        onPress={() => void handleSendWhatsAppCode()}
-                      >
-                        <Text
-                          style={[
-                            styles.otpLinkActive,
-                            resendSeconds > 0 && { color: COLORS.textMuted },
-                          ]}
-                        >
-                          {resendSeconds > 0
-                            ? `Повторить через ${resendSeconds} с`
-                            : 'Отправить повторно'}
-                        </Text>
-                      </TouchableOpacity>
-                    </View>
-                  </>
-                )
-              ) : (
-                <>
-                  {patientMode === 'phone' ? (
-                    <View style={styles.fieldGroup}>
-                      <Text style={styles.fieldLabel}>Номер телефона</Text>
-                      <View style={styles.inputRow}>
-                        <Phone size={18} color={COLORS.textSecondary} />
-                        <TextInput
-                          style={styles.inputInner}
-                          value={phone}
-                          onChangeText={setPhone}
-                          placeholder="+7 777 788 8888"
-                          placeholderTextColor={COLORS.textMuted}
-                          keyboardType="phone-pad"
-                        />
-                      </View>
-                    </View>
-                  ) : (
-                    <View style={styles.fieldGroup}>
-                      <Text style={styles.fieldLabel}>ИИН пациента</Text>
-                      <View style={styles.inputRow}>
-                        <ShieldCheck size={18} color={COLORS.textSecondary} />
-                        <TextInput
-                          style={styles.inputInner}
-                          value={iin}
-                          onChangeText={(val) =>
-                            setIin(normalizeDigits(val).slice(0, 12))
-                          }
-                          placeholder="12 цифр ИИН"
-                          placeholderTextColor={COLORS.textMuted}
-                          keyboardType="number-pad"
-                          maxLength={12}
-                        />
-                      </View>
-                    </View>
-                  )}
-
-                  <View style={styles.fieldGroup}>
-                    <Text style={styles.fieldLabel}>Пароль</Text>
-                    <View style={styles.inputRow}>
-                      <KeyRound size={18} color={COLORS.textSecondary} />
-                      <TextInput
-                        style={styles.inputInner}
-                        value={password}
-                        onChangeText={setPassword}
-                        placeholder="Введите пароль"
-                        placeholderTextColor={COLORS.textMuted}
-                        secureTextEntry
-                      />
-                    </View>
-                  </View>
-
-                  {error ? (
-                    <View style={styles.errorBox}>
-                      <Text style={styles.errorText}>{error}</Text>
-                    </View>
-                  ) : null}
-
+          {step === 'phone' ? (
+            <View style={styles.roleSwitcher}>
+              {(['patient', 'doctor'] as const).map((item) => {
+                const active = role === item;
+                const Icon = item === 'patient' ? User : Stethoscope;
+                return (
                   <TouchableOpacity
-                    style={[commonStyles.primaryButton, loading && { opacity: 0.7 }]}
-                    onPress={handlePatientLogin}
+                    key={item}
+                    style={[styles.roleTab, active && styles.roleTabActive]}
+                    onPress={() => {
+                      setRole(item);
+                      setError(null);
+                    }}
                     disabled={loading}
-                    activeOpacity={0.85}
+                    accessibilityState={{ selected: active }}
                   >
-                    {loading ? (
-                      <ActivityIndicator color={COLORS.white} />
-                    ) : (
-                      <Text style={commonStyles.primaryButtonText}>
-                        Войти как пациент
-                      </Text>
-                    )}
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={commonStyles.outlineButton}
-                    onPress={resetModeratorCredentials}
-                    activeOpacity={0.8}
-                  >
-                    <RotateCcw size={16} color={COLORS.primaryDark} />
-                    <Text style={styles.resetText}>
-                      Сбросить / Заполнить тестовый вход MD
+                    <Icon size={18} color={active ? COLORS.white : COLORS.textSecondary} />
+                    <Text style={[styles.roleTabText, active && styles.roleTabTextActive]}>
+                      {item === 'patient' ? 'Я пациент' : 'Я врач'}
                     </Text>
                   </TouchableOpacity>
-
-                  <View style={styles.hintBanner}>
-                    <Text style={styles.hintTitle}>
-                      Тестовый аккаунт модератора
-                    </Text>
-                    <Text style={styles.hintBody}>
-                      Телефон: +7 777 788 8888 • Пароль: n65E7759
-                    </Text>
-                  </View>
-                </>
-              )}
+                );
+              })}
             </View>
-          ) : (
-            <View style={[commonStyles.card, styles.authCard]}>
-              <View style={styles.doctorHeaderRow}>
-                <Text style={styles.cardHeading}>Выбор врача клиники</Text>
-                <TouchableOpacity onPress={() => void loadDoctorsAndBranches(true)}>
-                  <Text style={styles.refreshLink}>Обновить</Text>
-                </TouchableOpacity>
-              </View>
-              <Text style={commonStyles.mutedText}>
-                Действующие врачи двух филиалов из MyDoc
-              </Text>
+          ) : null}
 
-              <View style={styles.inputRow}>
-                <Search size={18} color={COLORS.textSecondary} />
-                <TextInput
-                  style={styles.inputInner}
-                  value={doctorQuery}
-                  onChangeText={setDoctorQuery}
-                  placeholder="Поиск по ФИО, специальности или ID..."
-                  placeholderTextColor={COLORS.textMuted}
-                />
-              </View>
-
-              {error ? (
-                <View style={styles.errorBox}>
-                  <Text style={styles.errorText}>{error}</Text>
-                </View>
-              ) : null}
-
-              {loadingDoctors ? (
-                <View style={styles.loadingBlock}>
-                  <ActivityIndicator size="large" color={COLORS.primary} />
-                  <Text style={commonStyles.mutedText}>
-                    Загружаем врачей и филиалы...
-                  </Text>
-                </View>
-              ) : (
-                <FlatList
-                  data={filteredDoctors}
-                  scrollEnabled={false}
-                  keyExtractor={(item) => String(item.id)}
-                  ItemSeparatorComponent={() => <View style={{ height: 10 }} />}
-                  ListEmptyComponent={
-                    <Text style={[commonStyles.mutedText, { textAlign: 'center', paddingVertical: 16 }]}>
-                      Врачи не найдены
-                    </Text>
-                  }
-                  renderItem={({ item }) => (
-                    <TouchableOpacity
-                      style={styles.doctorItem}
-                      onPress={() => void handleDoctorSelect(item)}
-                      activeOpacity={0.8}
-                    >
-                      <View style={styles.doctorAvatar}>
-                        <UserCheck size={20} color={COLORS.primaryDark} />
-                      </View>
-                      <View style={{ flex: 1 }}>
-                        <Text style={styles.doctorName}>{item.fullname}</Text>
-                        <Text style={styles.doctorPosition}>
-                          {item.position ?? 'Должность не указана'} • ID {item.id}
-                        </Text>
-                        <View style={styles.branchTagRow}>
-                          <Building2 size={12} color={COLORS.textSecondary} />
-                          <Text style={styles.branchTagText}>
-                            {item.branch_ids
-                              .map((id) => branches.find((b) => b.id === id)?.name ?? `№${id}`)
-                              .join(', ')}
-                          </Text>
-                        </View>
-                      </View>
-                    </TouchableOpacity>
-                  )}
-                />
-              )}
-            </View>
-          )}
+          <View style={[commonStyles.card, styles.authCard]}>
+            {step === 'phone' ? renderPhoneStep() : null}
+            {step === 'code' ? renderCodeStep() : null}
+            {step === 'cards' ? renderCardsStep() : null}
+            {step === 'register' ? renderRegisterStep() : null}
+          </View>
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -893,6 +524,14 @@ const styles = StyleSheet.create({
     color: COLORS.textPrimary,
     paddingVertical: 10,
   },
+  codeInput: {
+    flex: 1,
+    fontSize: 22,
+    fontWeight: '700',
+    letterSpacing: 6,
+    color: COLORS.textPrimary,
+    paddingVertical: 10,
+  },
   errorBox: {
     backgroundColor: COLORS.statusCancelledBg,
     borderRadius: 10,
@@ -903,44 +542,7 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '600',
   },
-  resetText: {
-    color: COLORS.primaryDark,
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  hintBanner: {
-    backgroundColor: COLORS.background,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    padding: 12,
-    gap: 2,
-  },
-  hintTitle: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: COLORS.textPrimary,
-  },
-  hintBody: {
-    fontSize: 12,
-    color: COLORS.textSecondary,
-  },
-  doctorHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  refreshLink: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: COLORS.primary,
-  },
-  loadingBlock: {
-    paddingVertical: 28,
-    alignItems: 'center',
-    gap: 10,
-  },
-  doctorItem: {
+  patientItem: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
@@ -950,7 +552,7 @@ const styles = StyleSheet.create({
     borderColor: COLORS.border,
     backgroundColor: COLORS.background,
   },
-  doctorAvatar: {
+  avatar: {
     width: 44,
     height: 44,
     borderRadius: 22,
@@ -958,35 +560,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  doctorName: {
+  patientName: {
     fontSize: 15,
     fontWeight: '700',
     color: COLORS.textPrimary,
-  },
-  doctorPosition: {
-    fontSize: 12,
-    color: COLORS.textSecondary,
-    marginTop: 2,
-  },
-  branchTagRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    marginTop: 4,
-  },
-  branchTagText: {
-    fontSize: 11,
-    color: COLORS.textSecondary,
-  },
-  successBox: {
-    backgroundColor: COLORS.statusConfirmedBg,
-    borderRadius: 10,
-    padding: 12,
-  },
-  successText: {
-    color: COLORS.statusConfirmedText,
-    fontSize: 13,
-    fontWeight: '600',
   },
   otpFooterRow: {
     flexDirection: 'row',
