@@ -21,7 +21,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Settings → Secrets and variables → Actions → Variables → API_URL
-      EXPO_PUBLIC_API_URL: ${{ vars.API_URL }}
+      EXPO_PUBLIC_API_URL: ${{ vars.API_URL || 'https://mydoc-server-p7kr.onrender.com' }}
+      # Сборка из другой ветки — отдельное приложение без публикации релиза.
+      IS_RELEASE: ${{ github.event_name == 'release' || github.ref_type == 'tag' || github.ref_name == 'main' || github.ref_name == 'master' }}
 
     steps:
       - name: Check server URL
@@ -57,6 +59,17 @@ jobs:
 
       - name: Install dependencies
         run: npm ci --legacy-peer-deps
+
+      - name: Use a separate app id for branch builds
+        if: env.IS_RELEASE != 'true'
+        run: |
+          node -e '
+          const fs = require("fs");
+          const app = JSON.parse(fs.readFileSync("app.json", "utf8"));
+          app.expo.name = "MyDoc SMS";
+          app.expo.android.package = "kz.mydoc.mobile.sms";
+          fs.writeFileSync("app.json", JSON.stringify(app, null, 2));
+          '
 
       - name: Expo Prebuild Android
         run: npx expo prebuild --platform android --clean --no-install
@@ -125,6 +138,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Publish APK to GitHub Releases
+        if: env.IS_RELEASE == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
