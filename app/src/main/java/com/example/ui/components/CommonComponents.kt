@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.data.AlmatyDateUtils
+import com.example.data.BookingAvailabilityResult
 import com.example.data.QueueState
 import com.example.model.AppointmentJournalItem
 import com.example.model.BookingSlot
@@ -392,12 +393,13 @@ fun VisitCard(visit: AppointmentJournalItem, actions: @Composable () -> Unit = {
 @Composable
 fun RescheduleDialog(
   appointment: AppointmentJournalItem,
-  onLoadSlots: suspend (day: String) -> Result<List<BookingSlot>>,
+  onLoadSlots: suspend (day: String) -> Result<BookingAvailabilityResult>,
   onDismiss: () -> Unit,
   onConfirm: (day: String, timeFrom: String, onError: (String) -> Unit) -> Unit,
 ) {
   val days = remember { AlmatyDateUtils.upcomingDays(7) }
   var selectedDay by remember { mutableStateOf(days.first().date) }
+  var availableDates by remember { mutableStateOf<List<String>>(emptyList()) }
   var slots by remember { mutableStateOf<List<BookingSlot>>(emptyList()) }
   var loadingSlots by remember { mutableStateOf(true) }
   var selectedTime by remember { mutableStateOf<String?>(null) }
@@ -409,7 +411,16 @@ fun RescheduleDialog(
     selectedTime = null
     errorMsg = null
     onLoadSlots(selectedDay)
-      .onSuccess { slots = it }
+      .onSuccess {
+        availableDates = it.availableDates
+        slots = it.slots
+        // Сегодня времени нет — сразу открываем ближайший доступный день.
+        val nearest = it.availableDates.firstOrNull()
+        if (it.slots.isEmpty() && selectedDay == days.first().date && nearest != null && nearest > selectedDay) {
+          selectedDay = nearest
+          return@LaunchedEffect
+        }
+      }
       .onFailure {
         slots = emptyList()
         errorMsg = it.message ?: "Не удалось загрузить свободные слоты"
@@ -431,12 +442,13 @@ fun RescheduleDialog(
         )
         Text("Выберите дату:", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = DeepNavy)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          items(days) { d ->
-            val active = d.date == selectedDay
+          val dates = availableDates.take(14).ifEmpty { days.map { it.date } }
+          items((dates + selectedDay).distinct().sorted()) { date ->
+            val active = date == selectedDay
             FilterChip(
               selected = active,
-              onClick = { selectedDay = d.date },
-              label = { Text("${d.weekday}, ${d.label}") },
+              onClick = { selectedDay = date },
+              label = { Text(AlmatyDateUtils.dayChipLabel(date)) },
               colors = FilterChipDefaults.filterChipColors(
                 selectedContainerColor = MedicalTeal,
                 selectedLabelColor = PureWhite,

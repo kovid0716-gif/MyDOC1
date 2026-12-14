@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AlmatyDateUtils
+import com.example.data.BookingAvailabilityResult
 import com.example.data.LocalMyDocStore
 import com.example.data.MyDocApiClient
 import com.example.data.QueueState
@@ -270,20 +271,24 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   /** Свободное время для переноса: та же услуга, тот же врач и та же длительность. */
-  suspend fun loadRescheduleSlots(appointment: AppointmentJournalItem, day: String): Result<List<BookingSlot>> {
+  suspend fun loadRescheduleSlots(
+    appointment: AppointmentJournalItem,
+    day: String,
+  ): Result<BookingAvailabilityResult> {
     val masterId = appointment.masterId
-    if (masterId == null || appointment.serviceIds.isEmpty()) return Result.success(emptyList())
+    if (masterId == null || appointment.serviceIds.isEmpty()) {
+      return Result.success(BookingAvailabilityResult(emptyList(), emptyList()))
+    }
     val from = AlmatyDateUtils.parseTimeToSecondsOfDay(appointment.timeFrom)
     val to = AlmatyDateUtils.parseTimeToSecondsOfDay(appointment.timeTo)
     return attempt {
       api.getBookingAvailability(
-          branchId = appointment.branchId,
-          serviceIds = appointment.serviceIds,
-          staffId = masterId,
-          day = day,
-          durationMinutes = if (from != null && to != null && to > from) (to - from) / 60 else null,
-        )
-        .slots
+        branchId = appointment.branchId,
+        serviceIds = appointment.serviceIds,
+        staffId = masterId,
+        day = day,
+        durationMinutes = if (from != null && to != null && to > from) (to - from) / 60 else null,
+      )
     }
   }
 
