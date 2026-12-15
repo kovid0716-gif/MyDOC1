@@ -349,7 +349,11 @@ fun EmptyStateCard(
 
 /** Одна запись журнала MyDoc: услуга, врач, время, статус и стоимость. */
 @Composable
-fun VisitCard(visit: AppointmentJournalItem, actions: @Composable () -> Unit = {}) {
+fun VisitCard(
+  visit: AppointmentJournalItem,
+  header: @Composable () -> Unit = {},
+  actions: @Composable () -> Unit = {},
+) {
   Card(
     modifier = Modifier.fillMaxWidth(),
     shape = RoundedCornerShape(16.dp),
@@ -357,6 +361,7 @@ fun VisitCard(visit: AppointmentJournalItem, actions: @Composable () -> Unit = {
     border = BorderStroke(1.dp, BorderSlate),
   ) {
     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      header()
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,

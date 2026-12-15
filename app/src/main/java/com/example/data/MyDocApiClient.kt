@@ -94,13 +94,20 @@ class MyDocApiClient(context: Context) {
   private val queueMutex = Mutex()
   private val cacheLocks = ConcurrentHashMap<String, Mutex>()
   private val knownPatients = ConcurrentHashMap<Int, Patient>()
+  private val missingPatients: MutableSet<Int> = ConcurrentHashMap.newKeySet()
   private var lastRequestAtMs = 0L
   private val _queueState = MutableStateFlow(QueueState())
   val queueState: StateFlow<QueueState> = _queueState.asStateFlow()
 
+  /** Данные пациентов не должны пережить выход из аккаунта. */
+  fun clearMemory() {
+    knownPatients.clear()
+    missingPatients.clear()
+  }
+
   fun clearCache() {
     prefs.edit().clear().apply()
-    knownPatients.clear()
+    clearMemory()
   }
 
   private fun changePending(delta: Int) {
@@ -115,8 +122,10 @@ class MyDocApiClient(context: Context) {
     path: String,
     method: String = "GET",
     bodyJson: JSONObject? = null,
+    // Фоновое обновление не показывается в полосе синхронизации.
+    silent: Boolean = false,
   ): String {
-    changePending(1)
+    if (!silent) changePending(1)
     return try {
       queueMutex.withLock {
         val elapsed = System.currentTimeMillis() - lastRequestAtMs
@@ -128,7 +137,7 @@ class MyDocApiClient(context: Context) {
         }
       }
     } finally {
-      changePending(-1)
+      if (!silent) changePending(-1)
     }
   }
 
@@ -195,7 +204,11 @@ class MyDocApiClient(context: Context) {
   private fun encode(value: Any): String = URLEncoder.encode(value.toString(), "UTF-8")
 
   /** Загружает все страницы списка: и курсорную, и постраничную разбивку MyDoc. */
-  private suspend fun fetchAll(path: String, vararg params: Pair<String, Any?>): List<JSONObject> {
+  private suspend fun fetchAll(
+    path: String,
+    vararg params: Pair<String, Any?>,
+    silent: Boolean = false,
+  ): List<JSONObject> {
     val rows = mutableListOf<JSONObject>()
     var cursor: String? = null
     var page = 1
@@ -204,7 +217,7 @@ class MyDocApiClient(context: Context) {
       params.forEach { (key, value) -> if (value != null) parts.add("$key=${encode(value)}") }
       parts.add("limit=$PAGE_LIMIT")
       if (cursor != null) parts.add("cursor=${encode(cursor)}") else if (page > 1) parts.add("page=$page")
-      val raw = queuedRequest("$path?${parts.joinToString("&")}")
+      val raw = queuedRequest("$path?${parts.joinToString("&")}", silent = silent)
       rows += extractRows(raw)
       val pagination =
         if (raw.trim().startsWith("{")) JSONObject(raw).optJSONObject("Pagination") else null
@@ -357,11 +370,16 @@ class MyDocApiClient(context: Context) {
     }
   }
 
-  suspend fun getPatientById(patientId: Int): Patient? =
-    extractRows(queuedRequest("/patients?id=$patientId"))
-      .map(::mapPatient)
-      .firstOrNull { it.id == patientId }
-      ?.also { knownPatients[it.id] = it }
+  suspend fun getPatientById(patientId: Int): Patient? {
+    val patient =
+      extractRows(queuedRequest("/patients?id=$patientId")).map(::mapPatient).firstOrNull { it.id == patientId }
+    if (patient == null) {
+      missingPatients.add(patientId)
+    } else {
+      knownPatients[patientId] = patient
+    }
+    return patient
+  }
 
   /** Картотека филиала: его пациенты и те, кто был в нём на приёме. */
   suspend fun getBranchPatients(branchId: Int): List<Patient> {
@@ -377,6 +395,7 @@ class MyDocApiClient(context: Context) {
     patientId: Int? = null,
     masterId: Int? = null,
     day: String? = null,
+    silent: Boolean = false,
   ): List<AppointmentJournalItem> {
     val rows =
       fetchAll(
@@ -385,6 +404,7 @@ class MyDocApiClient(context: Context) {
         "patient_id" to patientId,
         "master_id" to masterId,
         "day" to day,
+        silent = silent,
       )
     if (rows.isEmpty()) return emptyList()
     val serviceNames = optional(emptyMap()) { getServiceNames() }
@@ -392,7 +412,7 @@ class MyDocApiClient(context: Context) {
     if (masterId != null) {
       rows
         .filter { it.int("rec_status") != 0 }
-        .mapNotNull { it.int("patient_id")?.takeIf { id -> id > 0 && !knownPatients.containsKey(id) } }
+        .mapNotNull { it.int("patient_id")?.takeIf { id -> id > 0 && !knownPatients.containsKey(id) && id !in missingPatients } }
         .distinct()
         .take(MAX_PATIENT_LOOKUPS)
         .forEach { id -> optional(null) { getPatientById(id) } }
@@ -462,6 +482,18 @@ class MyDocApiClient(context: Context) {
         duration = parseDurationMinutes(o),
       )
     }
+  }
+
+  private suspend fun getCountries(): List<JSONObject> =
+    cachedRows("countries", false) { extractRows(queuedRequest("/countries")) }
+
+  private suspend fun getPatientSources(): List<JSONObject> =
+    cachedRows("patientsources", false) { extractRows(queuedRequest("/patientsources")) }
+
+  /** Справочники для оформления записи загружаются заранее, чтобы подтверждение прошло сразу. */
+  suspend fun warmUpBooking() {
+    getCountries()
+    getPatientSources()
   }
 
   suspend fun getBookingStaff(branchId: Int, serviceId: Int): List<BookingStaffMember> =
@@ -548,8 +580,8 @@ class MyDocApiClient(context: Context) {
     patientId: Int,
   ) {
     val time = requireTime(timeFrom)
-    val countries = cachedRows("countries", false) { extractRows(queuedRequest("/countries")) }
-    val sources = cachedRows("patientsources", false) { extractRows(queuedRequest("/patientsources")) }
+    val countries = getCountries()
+    val sources = getPatientSources()
     val country =
       countries.firstOrNull { it.firstStr("name", "title") == "Казахстан" } ?: countries.firstOrNull()
     val source =

@@ -50,6 +50,24 @@ object AlmatyDateUtils {
     return if (time.isEmpty()) date else "$date, $time"
   }
 
+  /** Сколько осталось до приёма: «через 45 мин», «через 2 ч 10 мин», «завтра в 11:00», «через 3 дн.». */
+  fun formatTimeUntil(day: String, time: String, now: Date = Date()): String {
+    val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = almatyTz }
+    val start = runCatching { sdf.parse("$day $time") }.getOrNull() ?: return ""
+    val midnight = sdf.parse("${formatAlmatyDate(now)} 00:00") ?: return ""
+    val days = (start.time - midnight.time) / 86_400_000L
+    if (days == 1L) return "завтра в $time"
+    if (days > 1L) return "через $days дн."
+    val minutes = ((start.time - now.time + 59_999L) / 60_000L).coerceAtLeast(1L)
+    val hours = minutes / 60
+    val rest = minutes % 60
+    return when {
+      hours == 0L -> "через $rest мин"
+      rest == 0L -> "через $hours ч"
+      else -> "через $hours ч $rest мин"
+    }
+  }
+
   /** Подпись дня для ленты дат: «Завтра, 15 дек», «Ср, 16 дек». */
   fun dayChipLabel(date: String): String {
     upcomingDays(2).firstOrNull { it.date == date }?.let { return "${it.weekday}, ${it.label}" }

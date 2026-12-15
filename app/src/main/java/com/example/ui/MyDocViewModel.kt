@@ -22,6 +22,8 @@ import com.example.model.PatientSeeingGroup
 import com.example.model.PatientSeeingRecord
 import com.example.model.PaymentCheck
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,6 +47,8 @@ data class MyDocUiState(
   val patientTab: PatientTab = PatientTab.HOME,
   val patientAppointments: List<AppointmentJournalItem> = emptyList(),
   val loadingAppointments: Boolean = false,
+  // Уже загруженное остаётся на экране, пока приходят свежие данные.
+  val journalLoaded: Boolean = false,
   val cancellingId: Int? = null,
   val patientError: String? = null,
 
@@ -67,12 +71,14 @@ data class MyDocUiState(
   val payments: List<JournalPayment> = emptyList(),
   val checks: List<PaymentCheck> = emptyList(),
   val medcardLoading: Boolean = false,
+  val medcardLoaded: Boolean = false,
   val medcardError: String? = null,
 
   // Doctor
   val doctorTab: DoctorTab = DoctorTab.SCHEDULE,
   val doctorScheduleDay: String = AlmatyDateUtils.formatAlmatyDate(),
-  val doctorAppointments: List<AppointmentJournalItem> = emptyList(),
+  val schedules: Map<String, List<AppointmentJournalItem>> = emptyMap(),
+  val newAppointmentIds: Set<Int> = emptySet(),
   val doctorPatients: List<Patient> = emptyList(),
   val doctorLoading: Boolean = false,
   val doctorError: String? = null,
@@ -85,7 +91,15 @@ data class MyDocUiState(
   val detailError: String? = null,
   val syncingAll: Boolean = false,
   val syncNotice: String? = null,
-)
+) {
+  val scheduleLoaded: Boolean
+    get() = doctorScheduleDay in schedules
+
+  val doctorAppointments: List<AppointmentJournalItem>
+    get() = schedules[doctorScheduleDay].orEmpty()
+}
+
+private const val SCHEDULE_REFRESH_MS = 6_000L
 
 class MyDocViewModel(application: Application) : AndroidViewModel(application) {
   private val api = MyDocApiClient(application)
@@ -240,6 +254,8 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun logout() {
+    setScheduleVisible(false)
+    api.clearMemory()
     store.clearSession()
     _ui.value = MyDocUiState(branches = _ui.value.branches, doctors = _ui.value.doctors)
   }
@@ -248,7 +264,7 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
     _ui.update { it.copy(patientTab = tab, bookingSuccessMessage = null) }
     when (tab) {
       PatientTab.HOME -> refreshPatientHome()
-      PatientTab.BOOKING -> if (_ui.value.services.isEmpty()) loadBookingServices()
+      PatientTab.BOOKING -> loadBookingServicesIfNeeded()
       PatientTab.MEDCARD -> loadMedcardData()
       PatientTab.PROFILE -> Unit
     }
@@ -265,7 +281,11 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
       // Пока шёл ответ, пациент мог выйти или сменить филиал.
       if (patientSession != session) return@launch
       result
-        .onSuccess { list -> _ui.update { it.copy(patientAppointments = list, loadingAppointments = false) } }
+        .onSuccess { list ->
+          _ui.update { it.copy(patientAppointments = list, loadingAppointments = false, journalLoaded = true) }
+          // Экран записи готовим заранее, пока пациент смотрит свои приёмы.
+          loadBookingServicesIfNeeded()
+        }
         .onFailure { e -> _ui.update { it.copy(loadingAppointments = false, patientError = e.text()) } }
     }
   }
@@ -304,6 +324,7 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
       attempt { api.rescheduleAppointment(appointment.id, masterId, appointment.serviceIds, day, timeFrom) }
         .onSuccess {
           onDone()
+          _ui.update { it.copy(journalLoaded = false) }
           refreshPatientHome()
         }
         .onFailure { e -> onError(e.text()) }
@@ -316,10 +337,66 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       attempt { api.cancelAppointment(appointment.id, appointment.branchId) }
         .onSuccess {
-          _ui.update { it.copy(cancellingId = null) }
+          _ui.update { it.copy(cancellingId = null, journalLoaded = false) }
           refreshPatientHome()
         }
         .onFailure { e -> _ui.update { it.copy(cancellingId = null, patientError = e.text()) } }
+    }
+  }
+
+  private fun loadBookingServicesIfNeeded() {
+    val state = _ui.value
+    if (state.bookingStep == 1 && state.services.isEmpty() && !state.bookingLoading) loadBookingServices()
+  }
+
+  /** Повтор приёма: та же услуга и тот же врач, остаётся выбрать время. */
+  fun repeatVisit(visit: AppointmentJournalItem) {
+    val session = patientSession ?: return
+    val doctorId = visit.masterId ?: return
+    val serviceId = visit.serviceIds.singleOrNull() ?: return
+    val service = BookingService(id = serviceId, name = visit.serviceName ?: "Услуга не указана", categoryName = "")
+    val today = AlmatyDateUtils.formatAlmatyDate()
+    _ui.update {
+      it.copy(
+        patientTab = PatientTab.BOOKING,
+        bookingSuccessMessage = null,
+        bookingStep = 3,
+        selectedService = service,
+        staff = emptyList(),
+        selectedStaff =
+          BookingStaffMember(id = doctorId, fullname = visit.doctorName ?: "Врач №$doctorId", specialty = ""),
+        bookingDay = today,
+        availableDates = emptyList(),
+        slots = emptyList(),
+        selectedSlot = null,
+        bookingLoading = true,
+        bookingError = null,
+      )
+    }
+    viewModelScope.launch {
+      // Цена и длительность берутся текущие, а не из прошлой записи.
+      val result = attempt { api.getBookingStaff(session.selectedBranchId, service.id) }
+      val now = _ui.value
+      if (now.session != session || now.selectedService !== service || now.bookingStep != 3) return@launch
+      result
+        .onSuccess { list ->
+          val member = list.firstOrNull { it.id == doctorId }
+          if (member == null) {
+            _ui.update {
+              it.copy(
+                staff = list,
+                selectedStaff = null,
+                bookingStep = 2,
+                bookingLoading = false,
+                bookingError = "Этот врач сейчас не принимает по данной услуге. Выберите другого.",
+              )
+            }
+          } else {
+            _ui.update { it.copy(staff = list, selectedStaff = member) }
+            loadAvailabilityForDay(today, autoFallbackToAvailable = true)
+          }
+        }
+        .onFailure { e -> _ui.update { it.copy(bookingLoading = false, bookingError = e.text()) } }
     }
   }
 
@@ -330,7 +407,10 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
       val result = attempt { api.getBookingServices(session.selectedBranchId) }
       if (patientSession != session || _ui.value.bookingStep != 1) return@launch
       result
-        .onSuccess { list -> _ui.update { it.copy(services = list, bookingLoading = false) } }
+        .onSuccess { list ->
+          _ui.update { it.copy(services = list, bookingLoading = false) }
+          attempt { api.warmUpBooking() }
+        }
         .onFailure { e -> _ui.update { it.copy(bookingLoading = false, bookingError = e.text()) } }
     }
   }
@@ -418,6 +498,9 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
 
   fun setBookingStep(step: Int) {
     _ui.update { it.copy(bookingStep = step.coerceIn(1, 4), bookingLoading = false, bookingError = null) }
+    // После повтора приёма список услуг или врачей мог ещё не загрузиться.
+    loadBookingServicesIfNeeded()
+    if (_ui.value.bookingStep == 2 && _ui.value.staff.isEmpty()) reloadBookingStaff()
   }
 
   fun confirmBooking() {
@@ -444,6 +527,7 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
           _ui.update {
             it.copy(
               bookingLoading = false,
+              journalLoaded = false,
               bookingStep = 1,
               bookingDay = AlmatyDateUtils.formatAlmatyDate(),
               services = emptyList(),
@@ -474,10 +558,11 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
       val error = listOf(exams, payments, checks).firstNotNullOfOrNull { it.exceptionOrNull() }
       _ui.update {
         it.copy(
-          exams = exams.getOrDefault(emptyList()),
-          payments = payments.getOrDefault(emptyList()),
-          checks = checks.getOrDefault(emptyList()),
+          exams = exams.getOrDefault(it.exams),
+          payments = payments.getOrDefault(it.payments),
+          checks = checks.getOrDefault(it.checks),
           medcardLoading = false,
+          medcardLoaded = error == null,
           medcardError = error?.text(),
         )
       }
@@ -486,7 +571,9 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
 
   // Doctor Actions
   fun setDoctorTab(tab: DoctorTab) {
-    _ui.update { it.copy(doctorTab = tab, doctorError = null, doctorLoading = false) }
+    _ui.update {
+      it.copy(doctorTab = tab, doctorError = null, doctorLoading = false, newAppointmentIds = emptySet())
+    }
     when (tab) {
       DoctorTab.SCHEDULE -> refreshDoctorSchedule()
       DoctorTab.PATIENTS -> if (_ui.value.doctorPatients.isEmpty()) loadDoctorPatients()
@@ -495,28 +582,68 @@ class MyDocViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun setDoctorScheduleDay(day: String) {
-    _ui.update { it.copy(doctorScheduleDay = day, doctorAppointments = emptyList()) }
+    _ui.update { it.copy(doctorScheduleDay = day, newAppointmentIds = emptySet()) }
     refreshDoctorSchedule()
   }
 
+  private var scheduleUpdates: Job? = null
+
+  /** Пока врач смотрит расписание, запись пациента появляется в нём сама. */
+  fun setScheduleVisible(visible: Boolean) {
+    scheduleUpdates?.cancel()
+    scheduleUpdates =
+      if (!visible) {
+        null
+      } else {
+        viewModelScope.launch {
+          while (true) {
+            delay(SCHEDULE_REFRESH_MS)
+            if (!_ui.value.doctorLoading) loadSchedule(silent = true)
+          }
+        }
+      }
+  }
+
   fun refreshDoctorSchedule() {
+    _ui.update { it.copy(doctorLoading = true, doctorError = null) }
+    viewModelScope.launch { loadSchedule(silent = false) }
+  }
+
+  private suspend fun loadSchedule(silent: Boolean) {
     val session = doctorSession ?: return
     val day = _ui.value.doctorScheduleDay
-    _ui.update { it.copy(doctorLoading = true, doctorError = null) }
-    viewModelScope.launch {
-      val result = attempt {
-        api.getJournal(branchId = session.selectedBranchId, masterId = session.doctor.id, day = day)
-          .filter { !it.isCancelled }
-          .sortedBy { it.timeFrom }
-      }
-      val now = _ui.value
-      if (now.session != session || now.doctorScheduleDay != day || now.doctorTab != DoctorTab.SCHEDULE) {
-        return@launch
-      }
-      result
-        .onSuccess { list -> _ui.update { it.copy(doctorAppointments = list, doctorLoading = false) } }
-        .onFailure { e -> _ui.update { it.copy(doctorLoading = false, doctorError = e.text()) } }
+    val result = attempt {
+      api.getJournal(
+          branchId = session.selectedBranchId,
+          masterId = session.doctor.id,
+          day = day,
+          silent = silent,
+        )
+        .filter { !it.isCancelled }
+        .sortedBy { it.timeFrom }
     }
+    val now = _ui.value
+    if (now.session != session || now.doctorScheduleDay != day || now.doctorTab != DoctorTab.SCHEDULE) {
+      return
+    }
+    result
+      .onSuccess { list ->
+        _ui.update {
+          // Новая запись — та, которой не было при прошлой загрузке этого же дня.
+          val known = it.schedules[day]?.map { visit -> visit.id }?.toSet()
+          val added = if (known == null) emptyList() else list.map { visit -> visit.id }.filter { id -> id !in known }
+          it.copy(
+            schedules = it.schedules + (day to list),
+            newAppointmentIds = it.newAppointmentIds + added,
+            doctorLoading = if (silent) it.doctorLoading else false,
+            doctorError = null,
+          )
+        }
+      }
+      .onFailure { e ->
+        // Сбой фонового обновления не мешает: на экране остаются прошлые данные.
+        if (!silent) _ui.update { it.copy(doctorLoading = false, doctorError = e.text()) }
+      }
   }
 
   fun loadDoctorPatients() {

@@ -70,6 +70,17 @@ private class FakeMyDoc : Interceptor {
       .put("rec_status", 1)
       .put("details", JSONArray().put(JSONObject().put("service_id", 9).put("detail_status", 1).put("cost", "7000")))
 
+  /** Другой телефон записался в клинику, пока врач смотрит расписание. */
+  @Synchronized
+  fun addVisitFromAnotherPhone() {
+    visits += visit(4, tomorrow, 15 * 3600)
+  }
+
+  @Synchronized
+  fun removeVisitFromAnotherPhone() {
+    visits.removeAll { it.getInt("id") == 4 }
+  }
+
   private fun rows(vararg items: JSONObject) = JSONArray(items.toList())
 
   private val patient =
@@ -229,6 +240,11 @@ class DemoFlowTest {
     assertEquals("$name: осталось без перевода", emptyList<String>(), left)
   }
 
+  private fun waitNoText(text: String) =
+    rule.waitUntil(40_000) {
+      rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isEmpty()
+    }
+
   private fun signInPatient() {
     rule.onNodeWithTag("patient_phone_input").performScrollTo().performTextInput("+7 700 000 00 01")
     rule.onNodeWithTag("patient_password_input").performScrollTo().performTextInput("test")
@@ -267,6 +283,8 @@ class DemoFlowTest {
     rule.onNodeWithTag("confirm_booking_button").performScrollTo().performClick()
     waitText("Вы записаны на")
     waitTag("reschedule_btn_3")
+    waitText("Ближайший приём")
+    waitText("завтра в 17:20")
     shot("07-booked")
 
     val (call, body) = clinic.writes.single()
@@ -310,6 +328,14 @@ class DemoFlowTest {
     waitText("18:00–18:20")
     waitText("Тестов Тест")
     shot("11-schedule")
+    // Врач ничего не нажимает: запись с другого телефона появляется сама.
+    assertTrue(rule.onAllNodesWithText("Новая запись").fetchSemanticsNodes().isEmpty())
+    clinic.addVisitFromAnotherPhone()
+    waitText("Новая запись")
+    waitText("15:00–15:20")
+    shot("11b-schedule-live")
+    clinic.removeVisitFromAnotherPhone()
+    waitNoText("15:00–15:20")
     rule.onAllNodesWithText("Тестов Тест").onFirst().performScrollTo().performClick()
     waitText("Записи пациента (2)")
     rule.onNodeWithText("Карточка пациента").assertIsDisplayed()
@@ -325,6 +351,15 @@ class DemoFlowTest {
     assertEquals("DELETE /appointments/3", clinic.writes.last().first)
     assertTrue(rule.onAllNodes(hasTestTag("cancel_btn_3")).fetchSemanticsNodes().isEmpty())
     shot("13-cancelled")
+
+    // Повтор прошлого приёма сразу открывает выбор времени у того же врача.
+    rule.onNodeWithTag("repeat_btn_1").performScrollTo().performClick()
+    waitText("17:20")
+    waitText("Примеров Врач")
+    shot("14-repeat")
+    rule.onNode(hasText("17:20")).performScrollTo().performClick()
+    waitText("Подтверждение записи")
+    waitText("7 000 ₸")
   }
 
   @Test
@@ -388,6 +423,11 @@ class DemoFlowTest {
     tap("Ертең")
     waitText("Тестов Тест")
     kazakhShot("kk-12-schedule")
+    clinic.addVisitFromAnotherPhone()
+    waitText("Жаңа жазылу")
+    kazakhShot("kk-12b-schedule-live")
+    clinic.removeVisitFromAnotherPhone()
+    waitNoText("15:00–15:20")
     rule.onAllNodesWithText("Тестов Тест").onFirst().performScrollTo().performClick()
     waitText("Пациент жазылулары (2)")
     kazakhShot("kk-13-patient-card")

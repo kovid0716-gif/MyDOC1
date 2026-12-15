@@ -52,6 +52,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,11 +60,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.example.data.AlmatyDateUtils
 import com.example.model.AppSession
 import com.example.model.StatusTone
@@ -90,6 +95,9 @@ import com.example.ui.theme.StatusCancelledText
 import com.example.ui.theme.StatusConfirmedBg
 import com.example.ui.theme.StatusConfirmedText
 
+private val LiveGreen = Color(0xFF16A34A)
+private val NewVisitBg = Color(0xFFF0FDFA)
+
 @Composable
 fun DoctorScheduleScreen(
   session: AppSession.DoctorSession,
@@ -99,6 +107,15 @@ fun DoctorScheduleScreen(
   val doctorBranches =
     uiState.branches.filter { session.doctor.branchIds.contains(it.id) }.ifEmpty { uiState.branches }
   val days = remember { AlmatyDateUtils.upcomingDays(7) }
+  val haptic = LocalHapticFeedback.current
+
+  LifecycleResumeEffect(viewModel) {
+    viewModel.setScheduleVisible(true)
+    onPauseOrDispose { viewModel.setScheduleVisible(false) }
+  }
+  LaunchedEffect(uiState.newAppointmentIds) {
+    if (uiState.newAppointmentIds.isNotEmpty()) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+  }
 
   Column(modifier = Modifier.fillMaxSize().background(CoolAlabaster)) {
     ClinicHeader(
@@ -151,15 +168,51 @@ fun DoctorScheduleScreen(
         }
       }
 
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(modifier = Modifier.size(8.dp).background(LiveGreen, CircleShape))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text("Обновляется автоматически", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MutedSlate)
+      }
+
+      if (uiState.scheduleLoaded) {
+        val now = AlmatyDateUtils.formatAlmatyDateTime().take(16)
+        val waiting = uiState.doctorAppointments.filter { it.isUpcoming(now) }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+          listOf(
+              "Всего" to uiState.doctorAppointments.size.toString(),
+              "Ожидают" to waiting.size.toString(),
+              "Следующий" to (waiting.firstOrNull()?.timeFrom ?: "—"),
+            )
+            .forEach { (label, value) ->
+              Surface(
+                modifier = Modifier.weight(1f),
+                color = PureWhite,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, BorderSlate),
+              ) {
+                Column(
+                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
+                  horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                  Text(value, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = DarkTeal)
+                  Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MutedSlate, maxLines = 1)
+                }
+              }
+            }
+        }
+      }
+
       if (!uiState.doctorError.isNullOrBlank()) {
         Surface(color = StatusCancelledBg, shape = RoundedCornerShape(12.dp)) {
           Text(uiState.doctorError, color = StatusCancelledText, fontSize = 13.sp, modifier = Modifier.fillMaxWidth().padding(12.dp))
         }
       }
 
-      if (uiState.doctorLoading) {
-        Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-          CircularProgressIndicator(color = MedicalTeal)
+      if (!uiState.scheduleLoaded) {
+        if (uiState.doctorLoading) {
+          Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = MedicalTeal)
+          }
         }
       } else if (uiState.doctorAppointments.isEmpty()) {
         EmptyStateCard(
@@ -170,6 +223,7 @@ fun DoctorScheduleScreen(
       } else {
         uiState.doctorAppointments.forEach { item ->
           val pid = item.patientId
+          val isNew = item.id in uiState.newAppointmentIds
           Card(
             modifier = Modifier
               .fillMaxWidth()
@@ -178,10 +232,21 @@ fun DoctorScheduleScreen(
                 if (pid != null) viewModel.openDoctorPatient(pid, item.patientName)
               },
             shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = PureWhite),
-            border = BorderStroke(1.dp, BorderSlate),
+            colors = CardDefaults.cardColors(containerColor = if (isNew) NewVisitBg else PureWhite),
+            border = if (isNew) BorderStroke(2.dp, MedicalTeal) else BorderStroke(1.dp, BorderSlate),
           ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+              if (isNew) {
+                Surface(color = DarkTeal, shape = RoundedCornerShape(999.dp)) {
+                  Text(
+                    "Новая запись",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = PureWhite,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                  )
+                }
+              }
               Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Surface(color = SoftTeal, shape = RoundedCornerShape(999.dp)) {
                   Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {

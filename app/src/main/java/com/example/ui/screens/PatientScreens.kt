@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -43,8 +44,10 @@ import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -61,6 +64,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -81,6 +85,7 @@ import com.example.model.AppointmentJournalItem
 import com.example.model.StatusTone
 import com.example.model.isUpcoming
 import com.example.ui.i18n.LanguageSwitch
+import com.example.ui.i18n.Localization
 import com.example.ui.i18n.Text
 import com.example.ui.MyDocUiState
 import com.example.ui.MyDocViewModel
@@ -104,6 +109,58 @@ import com.example.ui.theme.StatusConfirmedBg
 import com.example.ui.theme.StatusConfirmedText
 import com.example.ui.theme.StatusPendingBg
 import com.example.ui.theme.StatusPendingText
+import kotlinx.coroutines.delay
+
+/** Строка над первой записью: сколько осталось до приёма и отправка сведений близким. */
+@Composable
+private fun NextVisitBar(visit: AppointmentJournalItem, branchName: String?) {
+  val context = LocalContext.current
+  // «Через 2 ч 10 мин» должно убывать, пока экран открыт.
+  var left by remember(visit) { mutableStateOf(AlmatyDateUtils.formatTimeUntil(visit.day, visit.timeFrom)) }
+  LaunchedEffect(visit) {
+    while (true) {
+      delay(30_000)
+      left = AlmatyDateUtils.formatTimeUntil(visit.day, visit.timeFrom)
+    }
+  }
+  Surface(color = DarkTeal, shape = RoundedCornerShape(12.dp), modifier = Modifier.testTag("next_visit_bar")) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Icon(Icons.Filled.Schedule, contentDescription = null, tint = PureWhite, modifier = Modifier.size(20.dp))
+      Spacer(modifier = Modifier.width(10.dp))
+      Column(modifier = Modifier.weight(1f)) {
+        Text("Ближайший приём", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = SoftTeal)
+        Text(left, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = PureWhite)
+      }
+      Button(
+        onClick = {
+          val message =
+            listOfNotNull(
+                "Приём в клинике",
+                visit.serviceName,
+                "${AlmatyDateUtils.formatDateRu(visit.day)}, ${visit.timeFrom}",
+                visit.doctorName?.let { "Врач: $it" },
+                branchName,
+              )
+              .joinToString("\n")
+          val send =
+            Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, Localization.tr(message))
+          context.startActivity(Intent.createChooser(send, null))
+        },
+        modifier = Modifier.heightIn(min = 44.dp),
+        shape = RoundedCornerShape(10.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = PureWhite, contentColor = DarkTeal),
+      ) {
+        Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text("Поделиться", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+      }
+    }
+  }
+}
 
 @Composable
 fun PatientHomeScreen(
@@ -197,7 +254,7 @@ fun PatientHomeScreen(
         }
       }
 
-      if (uiState.loadingAppointments) {
+      if (uiState.loadingAppointments && !uiState.journalLoaded) {
         Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
           CircularProgressIndicator(color = MedicalTeal)
         }
@@ -214,7 +271,14 @@ fun PatientHomeScreen(
           )
         }
         upcoming.forEach { appt ->
-          VisitCard(appt) {
+          VisitCard(
+            visit = appt,
+            header = {
+              if (appt == upcoming.first()) {
+                NextVisitBar(appt, uiState.branches.firstOrNull { it.id == appt.branchId }?.name)
+              }
+            },
+          ) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
               Button(
                 onClick = { rescheduleTarget = appt },
@@ -255,7 +319,22 @@ fun PatientHomeScreen(
         if (past.isEmpty()) {
           Text("В этом филиале у вас ещё не было приёмов.", fontSize = 13.sp, color = MutedSlate)
         }
-        past.asReversed().forEach { VisitCard(it) }
+        past.asReversed().forEach { visit ->
+          VisitCard(visit) {
+            if (visit.masterId != null && visit.serviceIds.size == 1) {
+              Button(
+                onClick = { viewModel.repeatVisit(visit) },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("repeat_btn_${visit.id}"),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = SoftTeal, contentColor = DarkTeal),
+              ) {
+                Icon(Icons.Filled.Repeat, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Записаться повторно", fontWeight = FontWeight.Bold)
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -656,7 +735,7 @@ fun MedicalRecordScreen(
         }
       }
 
-      if (uiState.medcardLoading) {
+      if (uiState.medcardLoading && !uiState.medcardLoaded) {
         Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
           CircularProgressIndicator(color = MedicalTeal)
         }
