@@ -81,7 +81,7 @@ private class FakeMyDoc : Interceptor {
       .put("dob", "2000-01-01")
       .put("branch_id", 2)
 
-  private fun answer(path: String, method: String, body: JSONObject?): Any {
+  private fun answer(path: String, method: String, body: JSONObject?, day: String?): Any {
     if (method != "GET") {
       writes += "$method $path" to (body ?: JSONObject())
       val id = path.substringAfterLast('/').toIntOrNull()
@@ -123,7 +123,10 @@ private class FakeMyDoc : Interceptor {
         JSONObject()
           .put("min_duration", 1200)
           .put("available_dates", JSONArray().put(tomorrow))
-          .put("slots", rows(JSONObject().put("from", 61200).put("to", 68400)))
+          .put(
+            "slots",
+            if (day?.startsWith(tomorrow) == true) rows(JSONObject().put("from", 61200).put("to", 68400)) else JSONArray(),
+          )
       "/countries" -> rows(JSONObject().put("id", 5).put("name", "Россия"), JSONObject().put("id", 1).put("name", "Казахстан"))
       "/patientsources" -> rows(JSONObject().put("id", 8).put("name", "Звонок"), JSONObject().put("id", 53).put("name", "Интернет"))
       "/patientseeing" ->
@@ -157,7 +160,7 @@ private class FakeMyDoc : Interceptor {
     val request = chain.request()
     val body = request.body?.let { b -> JSONObject(Buffer().also { b.writeTo(it) }.readUtf8()) }
     val path = request.url.encodedPath.removePrefix("/api")
-    val json = JSONObject().put("IsSuccess", true).put("Data", answer(path, request.method, body))
+    val json = JSONObject().put("IsSuccess", true).put("Data", answer(path, request.method, body, request.url.queryParameter("datetime")))
     return Response.Builder()
       .request(request)
       .protocol(Protocol.HTTP_1_1)
