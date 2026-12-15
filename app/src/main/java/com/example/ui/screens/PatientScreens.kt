@@ -581,6 +581,11 @@ fun BookingScreen(
             } else {
               days.map { it.date to "${it.weekday}, ${it.label}" }
             }
+          Text(
+            "${uiState.selectedStaff?.fullname.orEmpty()} • ${uiState.selectedService?.name.orEmpty()}",
+            fontSize = 13.sp,
+            color = MutedSlate,
+          )
           LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(dateOptions) { (dateStr, labelText) ->
               val active = dateStr == uiState.bookingDay

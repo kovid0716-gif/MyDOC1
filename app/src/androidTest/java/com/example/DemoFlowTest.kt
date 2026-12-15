@@ -354,6 +354,7 @@ class DemoFlowTest {
 
     // Повтор прошлого приёма сразу открывает выбор времени у того же врача.
     rule.onNodeWithTag("repeat_btn_1").performScrollTo().performClick()
+    waitText("3. Выберите дату и время")
     waitText("17:20")
     waitText("Примеров Врач")
     shot("14-repeat")
