@@ -24,7 +24,6 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -32,6 +31,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.model.AppSession
+import com.example.ui.i18n.Localization
+import com.example.ui.i18n.Text
 import com.example.ui.DoctorTab
 import com.example.ui.MyDocViewModel
 import com.example.ui.PatientTab
@@ -56,6 +57,7 @@ class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
+    Localization.init(applicationContext)
     setContent {
       MyApplicationTheme {
         val viewModel: MyDocViewModel = viewModel()

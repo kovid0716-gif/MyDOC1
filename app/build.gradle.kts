@@ -11,8 +11,8 @@ android {
     applicationId = "kz.mydoc.mobile.kotlin"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.3.0"
+    versionCode = 2
+    versionName = "1.4.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

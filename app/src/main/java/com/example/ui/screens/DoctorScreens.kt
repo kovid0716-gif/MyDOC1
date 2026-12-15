@@ -50,7 +50,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -69,6 +68,9 @@ import com.example.data.AlmatyDateUtils
 import com.example.model.AppSession
 import com.example.model.StatusTone
 import com.example.model.isUpcoming
+import com.example.ui.i18n.LanguageSwitch
+import com.example.ui.i18n.Localization
+import com.example.ui.i18n.Text
 import com.example.ui.MyDocUiState
 import com.example.ui.MyDocViewModel
 import com.example.ui.components.ClinicHeader
@@ -346,7 +348,7 @@ fun PatientDetailDoctorScreen(
       verticalAlignment = Alignment.CenterVertically,
     ) {
       IconButton(onClick = viewModel::closeDoctorPatient, modifier = Modifier.testTag("doctor_patient_back")) {
-        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад", tint = DeepNavy)
+        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = Localization.tr("Назад"), tint = DeepNavy)
       }
       Text("Карточка пациента", fontSize = 17.sp, fontWeight = FontWeight.ExtraBold, color = DeepNavy)
     }
@@ -621,6 +623,8 @@ fun DoctorProfileScreen(
           }
         }
       }
+
+      LanguageSwitch(modifier = Modifier.align(Alignment.CenterHorizontally))
 
       if (!uiState.syncNotice.isNullOrBlank()) {
         val isError = uiState.syncNotice.startsWith("Ошибка")

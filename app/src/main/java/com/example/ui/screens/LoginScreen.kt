@@ -40,7 +40,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -61,6 +60,8 @@ import androidx.compose.ui.unit.sp
 import com.example.data.AlmatyDateUtils
 import com.example.model.DoctorUser
 import com.example.model.Patient
+import com.example.ui.i18n.LanguageSwitch
+import com.example.ui.i18n.Text
 import com.example.ui.MyDocUiState
 import com.example.ui.theme.BorderSlate
 import com.example.ui.theme.CoolAlabaster
@@ -103,6 +104,8 @@ fun LoginScreen(
       .padding(20.dp),
     verticalArrangement = Arrangement.spacedBy(16.dp),
   ) {
+    LanguageSwitch(modifier = Modifier.align(Alignment.CenterHorizontally))
+
     Column(
       modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
       horizontalAlignment = Alignment.CenterHorizontally,

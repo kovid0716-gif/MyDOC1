@@ -59,7 +59,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -81,6 +80,8 @@ import com.example.model.AppSession
 import com.example.model.AppointmentJournalItem
 import com.example.model.StatusTone
 import com.example.model.isUpcoming
+import com.example.ui.i18n.LanguageSwitch
+import com.example.ui.i18n.Text
 import com.example.ui.MyDocUiState
 import com.example.ui.MyDocViewModel
 import com.example.ui.PatientTab
@@ -929,6 +930,8 @@ fun PatientProfileScreen(
           }
         }
       }
+
+      LanguageSwitch(modifier = Modifier.align(Alignment.CenterHorizontally))
 
       if (!uiState.syncNotice.isNullOrBlank()) {
         val isError = uiState.syncNotice.startsWith("Ошибка")

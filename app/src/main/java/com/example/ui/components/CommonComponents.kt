@@ -36,7 +36,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,6 +61,8 @@ import com.example.model.BookingSlot
 import com.example.model.Branch
 import com.example.model.StatusTone
 import com.example.model.statusMetaFor
+import com.example.ui.i18n.Localization
+import com.example.ui.i18n.Text
 import com.example.ui.theme.BorderSlate
 import com.example.ui.theme.CoolAlabaster
 import com.example.ui.theme.DarkTeal
@@ -217,7 +218,7 @@ fun ClinicHeader(
       ) {
         Icon(
           imageVector = Icons.Filled.Apartment,
-          contentDescription = "Выбрать филиал",
+          contentDescription = Localization.tr("Выбрать филиал"),
           tint = DarkTeal,
           modifier = Modifier.size(18.dp),
         )

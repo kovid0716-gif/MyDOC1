@@ -1,6 +1,8 @@
 package com.example
 
 import android.graphics.Bitmap
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -18,6 +20,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.example.data.AlmatyDateUtils
 import com.example.data.MyDocApiClient
+import com.example.ui.i18n.Localization
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -171,7 +174,7 @@ class DemoFlowTest {
 
   init {
     val context = InstrumentationRegistry.getInstrumentation().targetContext
-    listOf("mydoc_local_store_v1", "mydoc_api_cache_v5").forEach {
+    listOf("mydoc_local_store_v1", "mydoc_api_cache_v5", "mydoc_lang_v1").forEach {
       context.getSharedPreferences(it, 0).edit().clear().commit()
     }
     MyDocApiClient.testInterceptor = clinic
@@ -209,6 +212,18 @@ class DemoFlowTest {
     file.outputStream().use {
       instrumentation.uiAutomation.takeScreenshot().compress(Bitmap.CompressFormat.PNG, 100, it)
     }
+  }
+
+  /** Снимок казахского экрана; заодно проверяет, что непереведённых строк на нём не осталось. */
+  private fun kazakhShot(name: String) {
+    shot(name)
+    val left =
+      rule.onAllNodes(hasText("", substring = true), useUnmergedTree = true)
+        .fetchSemanticsNodes()
+        .flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }
+        .map { it.text }
+        .filter { Localization.toKazakh(it) != it }
+    assertEquals("$name: осталось без перевода", emptyList<String>(), left)
   }
 
   private fun signInPatient() {
@@ -307,5 +322,80 @@ class DemoFlowTest {
     assertEquals("DELETE /appointments/3", clinic.writes.last().first)
     assertTrue(rule.onAllNodes(hasTestTag("cancel_btn_3")).fetchSemanticsNodes().isEmpty())
     shot("13-cancelled")
+  }
+
+  @Test
+  fun kazakhInterface() {
+    rule.onNodeWithTag("lang_kk").performClick()
+    waitText("Мен пациентпін")
+    kazakhShot("kk-01-login")
+    rule.onNodeWithTag("patient_login_button").performScrollTo().performClick()
+    waitText("Кіру үшін құпиясөзді енгізіңіз.")
+
+    rule.onNodeWithTag("patient_phone_input").performScrollTo().performTextInput("+7 700 000 00 01")
+    rule.onNodeWithTag("patient_password_input").performScrollTo().performTextInput("test")
+    rule.onNodeWithTag("patient_login_button").performScrollTo().performClick()
+    waitText("Алдағы жазылулар")
+    waitText("Қабылдаулар тарихы (2)")
+    kazakhShot("kk-02-home")
+
+    rule.onNodeWithTag("quick_book_card").performScrollTo().performClick()
+    waitText("УЗИ почек")
+    kazakhShot("kk-03-services")
+    tap("УЗИ почек")
+    waitText("Примеров Врач")
+    kazakhShot("kk-04-staff")
+    tap("Примеров Врач")
+    waitText("17:20")
+    waitText("Ертең")
+    kazakhShot("kk-05-slots")
+    rule.onNode(hasText("17:20")).performScrollTo().performClick()
+    waitText("Жазылуды растау")
+    kazakhShot("kk-06-confirm")
+    rule.onNodeWithTag("confirm_booking_button").performScrollTo().performClick()
+    waitText("Сіз қабылдауға жазылдыңыз")
+    waitTag("reschedule_btn_3")
+    kazakhShot("kk-07-booked")
+    // Язык интерфейса не должен менять то, что уходит в MyDoc.
+    val (call, body) = clinic.writes.single()
+    assertEquals("POST /appointments", call)
+    assertEquals(clinic.tomorrow, body.getString("day"))
+    assertEquals("9", body.getString("service_ids"))
+    assertEquals(1, body.getInt("country_id"))
+
+    rule.onNodeWithTag("reschedule_btn_3").performScrollTo().performClick()
+    waitText("Жазылуды ауыстыру")
+    waitText("18:00")
+    kazakhShot("kk-08-reschedule")
+    tap("Жабу")
+
+    tap("Медкарта")
+    waitText("Норма")
+    kazakhShot("kk-09-medcard")
+    tap("Профиль")
+    waitTag("logout_button")
+    kazakhShot("kk-10-profile")
+    rule.onNodeWithTag("logout_button").performScrollTo().performClick()
+    waitTag("role_doctor_tab")
+
+    rule.onNodeWithTag("role_doctor_tab").performClick()
+    waitTag("doctor_card_77")
+    kazakhShot("kk-11-doctors")
+    rule.onNodeWithTag("doctor_card_77").performScrollTo().performClick()
+    tap("Ертең")
+    waitText("Тестов Тест")
+    kazakhShot("kk-12-schedule")
+    rule.onAllNodesWithText("Тестов Тест").onFirst().performScrollTo().performClick()
+    waitText("Пациент жазылулары (2)")
+    kazakhShot("kk-13-patient-card")
+    rule.onNodeWithTag("doctor_patient_back").performClick()
+
+    // Выбор языка переживает перезапуск экрана, обратно переключается из профиля.
+    rule.activityRule.scenario.recreate()
+    waitText("Кесте")
+    tap("Профиль")
+    waitTag("doctor_logout_button")
+    rule.onNodeWithTag("lang_ru").performScrollTo().performClick()
+    waitText("Профиль врача")
   }
 }
